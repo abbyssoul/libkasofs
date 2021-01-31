@@ -77,7 +77,8 @@ struct MockFs : public Filesystem {
 		}
 
 		auto writeResult = wrapMemory(buffer.data(), buffer.size())
-				.write(src, offset);
+				.slice(offset, buffer.size())
+				.write(src);
 
 		if (!writeResult)
 			return writeResult.moveError();

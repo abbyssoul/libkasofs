@@ -109,7 +109,8 @@ RamFS::write(OpenFID, INode& node, size_type offset, MemoryView src) {
 		buffer.resize(newSize);
 	}
 	auto writeResult = wrapMemory(buffer.data(), buffer.size())
-			.write(src, offset);
+			.slice(offset, buffer.size())
+			.write(src);
 
 	if (!writeResult)
 		return writeResult.moveError();

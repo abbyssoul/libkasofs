@@ -31,7 +31,7 @@ struct RamFS final : public kasofs::Filesystem {
 
 	static VfsNodeType const kNodeType;
 
-	RamFS(Solace::MemoryView::size_type bufferSize) noexcept
+	RamFS(Solace::MemoryView::size_type SOLACE_UNUSED(bufferSize)) noexcept
 	{}
 
 	// Filesystem interface
