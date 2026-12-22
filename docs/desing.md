@@ -64,6 +64,7 @@ such a descriptor with a single name, so no path is ever resolved and nobody can
 
 - **Never outside.** Symbolic links are shown as such and never followed. Files of another file system, such as what is
   mounted below the directory, are hidden: their inode numbers could be the same as those of other files.
+  An overlay file system with layers on different devices looks like that too, and can not be served.
 - **One user.** Only the user that the process runs as is let in, and the kernel decides what they can do, access control
   lists included. To serve several users, the process would have to change its identity for each request.
 - **Special files.** Devices, pipes and sockets are listed without permissions and can not be opened. None can be made.
