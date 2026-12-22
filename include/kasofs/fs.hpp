@@ -51,13 +51,19 @@ struct Filesystem {
 
 	virtual auto open(INode& node, Permissions op) -> Result<OpenFID> = 0;
 
-	virtual auto read(OpenFID fid, INode& node, size_type off, Solace::MutableMemoryView dest) ->Result<size_type> = 0;
+	virtual auto read(OpenFID fid, INode& node, size_type off, Solace::MutableMemoryView dest) -> Result<size_type> = 0;
 
 	virtual auto write(OpenFID fid, INode& node, size_type offset, Solace::MemoryView src) -> Result<size_type> = 0;
 
 	virtual auto seek(OpenFID fid, INode& node, size_type offset, SeekDirection direction) -> Result<size_type> = 0;
 
 	virtual auto close(OpenFID fid, INode& node) -> Result<void> = 0;
+
+	/**
+	 * Change the size of a node's data: drop the data past the new size, or extend it with zeros.
+	 * Drivers that can not resize data keep this default, which fails.
+	 */
+	virtual auto truncate(OpenFID fid, INode& node, size_type size) -> Result<void>;
 };
 
 

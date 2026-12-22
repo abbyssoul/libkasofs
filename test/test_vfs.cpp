@@ -13,6 +13,8 @@
  ******************************************************************************/
 #include "kasofs/vfs.hpp"    // Class being tested.
 
+#include "kasofs/extras/ramfsDriver.hpp"
+
 #include <gtest/gtest.h>
 #include <solace/output_utils.hpp>
 
@@ -42,7 +44,7 @@ struct MockFs : public Filesystem {
 		node.dataSize = buffer.size();
 
 		_nCreated += 1;
-		return Ok(std::move(node));
+		return Ok(mv(node));
 	}
 
 	kasofs::Result<void> destroyNode(INode&) override {
@@ -100,7 +102,7 @@ struct MockFs : public Filesystem {
 	auto filesOpen() const noexcept { return _nOpened; }
 	auto filesClosed() const noexcept { return _nClosed; }
 	auto nodesCreated() const noexcept { return _nCreated; }
-	auto nodesDestroyed() const noexcept { return _nCreated; }
+	auto nodesDestroyed() const noexcept { return _nDestroyed; }
 
 private:
 	std::string buffer;
@@ -115,6 +117,8 @@ private:
 
 struct SynthFs: public MockFs {
 
+	// Hides MockFs::dataType() on purpose: each driver type registers under its own id.
+	// cppcheck-suppress duplInheritedMember
 	static uint32 dataType() noexcept {
 		return 91228;
 	}
@@ -159,7 +163,8 @@ struct MockFsTest : public ::testing::Test {
 
 	void TearDown() override {
 		EXPECT_EQ(_mockFs->filesOpen(), _mockFs->filesClosed());
-		EXPECT_EQ(_mockFs->nodesCreated(), _mockFs->nodesDestroyed());
+		// Nodes still linked into the VFS are alive until the VFS is destroyed, after TearDown.
+		EXPECT_LE(_mockFs->nodesDestroyed(), _mockFs->nodesCreated());
 	}
 
 protected:
@@ -404,7 +409,11 @@ TEST_F(MockFsTest, unlinkingEmptyEnumeratedDirectoryIsOK) {
 			count += 1;
 		}
 		EXPECT_EQ(0U, count);
-		EXPECT_EQ(2U, vfs.size());
+
+		// The unlinked directory is not in the tree, but stays alive while it is enumerated
+		EXPECT_EQ(1U, vfs.size());
+		EXPECT_TRUE(vfs.nodeById(dirId).isNone());
+		EXPECT_EQ(0U, _mockFs->nodesDestroyed());
 	}
 
 	EXPECT_EQ(1U, vfs.size());
@@ -740,7 +749,7 @@ TEST_F(MockFsTest, testFileWriteUpdatesSize) {
 	char msg[] = "other-message";
 	auto buf = wrapMemory(msg);
 	{
-		auto maybeFile = vfs.open(owner, nodeId, Permissions::READ);
+		auto maybeFile = vfs.open(owner, nodeId, Permissions::READ | Permissions::WRITE);
 		ASSERT_TRUE(maybeFile.isOk());
 		ASSERT_TRUE((*maybeFile).write(buf).isOk());
 
@@ -843,4 +852,213 @@ TEST_F(MockFsTest, creatingDirectoryIsOK) {
 		count += 1;
 	}
 	EXPECT_EQ(3U, count);
+}
+
+
+TEST_F(MockFsTest, renamingKeepsTheNode) {
+	auto maybeId = vfs.mknode(vfs.rootId(), "old", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "old", "new").isOk());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "old").isNone());
+
+	auto const maybeEntry = vfs.lookup(vfs.rootId(), "new");
+	ASSERT_TRUE(maybeEntry.isSome());
+	EXPECT_EQ(*maybeId, (*maybeEntry).nodeId);
+	EXPECT_EQ(StringView{"new"}, (*maybeEntry).name);
+
+	auto const maybeNode = vfs.nodeById(*maybeId);
+	ASSERT_TRUE(maybeNode.isSome());
+	EXPECT_EQ(1U, (*maybeNode).nLinks);
+	EXPECT_EQ(2U, vfs.size());
+}
+
+TEST_F(MockFsTest, renamingNonEmptyDirectoryIsOk) {
+	auto maybeDirId = vfs.createDirectory(vfs.rootId(), "dir", owner);
+	ASSERT_TRUE(maybeDirId.isOk());
+	ASSERT_TRUE(vfs.mknode(*maybeDirId, "file", fsId, MockFs::dataType(), owner).isOk());
+
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "dir", "renamed").isOk());
+
+	auto const maybeEntry = vfs.lookup(vfs.rootId(), "renamed");
+	ASSERT_TRUE(maybeEntry.isSome());
+	EXPECT_TRUE(vfs.lookup((*maybeEntry).nodeId, "file").isSome());
+}
+
+TEST_F(MockFsTest, renamingOntoExistingNameFails) {
+	ASSERT_TRUE(vfs.mknode(vfs.rootId(), "a", fsId, MockFs::dataType(), owner).isOk());
+	ASSERT_TRUE(vfs.mknode(vfs.rootId(), "b", fsId, MockFs::dataType(), owner).isOk());
+
+	EXPECT_TRUE(vfs.rename(owner, vfs.rootId(), "a", "b").isError());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "a").isSome());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "b").isSome());
+}
+
+TEST_F(MockFsTest, renamingMissingNameFails) {
+	EXPECT_TRUE(vfs.rename(owner, vfs.rootId(), "missing", "new").isError());
+}
+
+TEST_F(MockFsTest, renamingRequiresWritePermissions) {
+	auto maybeDirId = vfs.createDirectory(vfs.rootId(), "dir", owner, 0755);
+	ASSERT_TRUE(maybeDirId.isOk());
+	ASSERT_TRUE(vfs.mknode(*maybeDirId, "file", fsId, MockFs::dataType(), owner).isOk());
+
+	EXPECT_TRUE(vfs.rename(User{1, 2}, *maybeDirId, "file", "other").isError());
+	EXPECT_TRUE(vfs.lookup(*maybeDirId, "file").isSome());
+}
+
+TEST_F(MockFsTest, entryOfFindsCurrentNameOfNode) {
+	auto maybeId = vfs.mknode(vfs.rootId(), "old", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+
+	auto maybeEntry = vfs.entryOf(vfs.rootId(), *maybeId);
+	ASSERT_TRUE(maybeEntry.isSome());
+	EXPECT_EQ(StringView{"old"}, (*maybeEntry).name);
+
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "old", "new").isOk());
+	maybeEntry = vfs.entryOf(vfs.rootId(), *maybeId);
+	ASSERT_TRUE(maybeEntry.isSome());
+	EXPECT_EQ(StringView{"new"}, (*maybeEntry).name);
+
+	ASSERT_TRUE(vfs.unlink(owner, vfs.rootId(), "new").isOk());
+	EXPECT_TRUE(vfs.entryOf(vfs.rootId(), *maybeId).isNone());
+}
+
+
+TEST_F(MockFsTest, fileOpenForReadingCanNotBeWritten) {
+	auto maybeNodeId = vfs.mknode(vfs.rootId(), "str1", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeNodeId);
+
+	auto maybeFile = vfs.open(owner, *maybeNodeId, Permissions::READ);
+	ASSERT_TRUE(maybeFile.isOk());
+
+	char msg[] = "other-message";
+	EXPECT_TRUE((*maybeFile).write(wrapMemory(msg)).isError());
+	EXPECT_TRUE((*maybeFile).truncate(0).isError());
+}
+
+TEST_F(MockFsTest, removingNodeKeepsOtherNodesReachable) {
+	// Removing a node used to shift every later node in the index, so their ids stopped resolving
+	auto maybeFirst = vfs.mknode(vfs.rootId(), "first", fsId, MockFs::dataType(), owner);
+	auto maybeSecond = vfs.mknode(vfs.rootId(), "second", fsId, MockFs::dataType(), owner);
+	auto maybeThird = vfs.mknode(vfs.rootId(), "third", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeFirst.isOk());
+	ASSERT_TRUE(maybeSecond.isOk());
+	ASSERT_TRUE(maybeThird.isOk());
+
+	ASSERT_TRUE(vfs.unlink(owner, vfs.rootId(), "first").isOk());
+	EXPECT_TRUE(vfs.nodeById(*maybeFirst).isNone());
+	EXPECT_TRUE(vfs.nodeById(*maybeSecond).isSome());
+	EXPECT_TRUE(vfs.nodeById(*maybeThird).isSome());
+	EXPECT_TRUE(vfs.walk(owner, vfs.rootId(), *makePath("third")).isOk());
+	EXPECT_EQ(3U, vfs.size());
+
+	// A removed node is destroyed by its driver
+	EXPECT_EQ(1U, _mockFs->nodesDestroyed());
+}
+
+TEST_F(MockFsTest, unlinkedOpenFileIsDestroyedWhenClosed) {
+	auto maybeId = vfs.mknode(vfs.rootId(), "id", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+	{
+		auto maybeFile = vfs.open(owner, *maybeId, Permissions::WRITE);
+		ASSERT_TRUE(maybeFile.isOk());
+		ASSERT_TRUE(vfs.unlink(owner, vfs.rootId(), "id").isOk());
+
+		// Still alive while open
+		EXPECT_EQ(0U, _mockFs->nodesDestroyed());
+		char msg[] = "data";
+		EXPECT_TRUE((*maybeFile).write(wrapMemory(msg)).isOk());
+	}
+
+	EXPECT_EQ(1U, _mockFs->nodesDestroyed());
+}
+
+TEST_F(MockFsTest, failingToLinkNewNodeDestroysIt) {
+	ASSERT_TRUE(vfs.mknode(vfs.rootId(), "id", fsId, MockFs::dataType(), owner).isOk());
+	EXPECT_TRUE(vfs.mknode(vfs.rootId(), "id", fsId, MockFs::dataType(), owner).isError());
+
+	EXPECT_EQ(2U, _mockFs->nodesCreated());
+	EXPECT_EQ(1U, _mockFs->nodesDestroyed());
+	EXPECT_EQ(2U, vfs.size());
+}
+
+TEST_F(MockFsTest, openFileSeesChangesMadeThroughVfs) {
+	auto maybeId = vfs.mknode(vfs.rootId(), "id", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+
+	{
+		auto maybeFile = vfs.open(owner, *maybeId, Permissions::READ);
+		ASSERT_TRUE(maybeFile.isOk());
+
+		auto node = *vfs.nodeById(*maybeId);
+		node.permissions = FilePermissions{0600};
+		ASSERT_TRUE(vfs.updateNode(*maybeId, node).isOk());
+
+		auto const stat = (*maybeFile).stat();
+		ASSERT_TRUE(stat.isOk());
+		EXPECT_EQ(FilePermissions{0600}, (*stat).permissions);
+	}
+
+	// Closing the file does not restore what it saw when it was opened
+	EXPECT_EQ(FilePermissions{0600}, (*vfs.nodeById(*maybeId)).permissions);
+}
+
+TEST(TestVfs, ramFsTruncate) {
+	auto vfs = Vfs{User{0, 0}, FilePermissions{0777}};
+	auto maybeRamFs = vfs.registerFilesystem<RamFS>(4096);
+	ASSERT_TRUE(maybeRamFs.isOk());
+	auto maybeId = vfs.mknode(vfs.rootId(), "ram", *maybeRamFs, RamFS::kNodeType, User{0, 0});
+	ASSERT_TRUE(maybeId.isOk());
+
+	auto maybeFile = vfs.open(User{0, 0}, *maybeId, Permissions::READ | Permissions::WRITE);
+	ASSERT_TRUE(maybeFile.isOk());
+	auto& file = *maybeFile;
+
+	char msg[] = "hello";
+	ASSERT_TRUE(file.write(wrapMemory(msg, 5)).isOk());
+	auto const versionAfterWrite = (*file.stat()).version;
+
+	ASSERT_TRUE(file.truncate(2).isOk());
+	EXPECT_EQ(2U, (*file.stat()).dataSize);
+	EXPECT_EQ(2U, (*vfs.nodeById(*maybeId)).dataSize);
+	EXPECT_LT(versionAfterWrite, (*file.stat()).version);
+
+	ASSERT_TRUE(file.truncate(4).isOk());  // Extends with zeros
+	char readBuffer[8] = {};
+	ASSERT_TRUE(file.read(wrapMemory(readBuffer)).isOk());
+	EXPECT_EQ('h', readBuffer[0]);
+	EXPECT_EQ('e', readBuffer[1]);
+	EXPECT_EQ(0, readBuffer[2]);
+}
+
+
+TEST_F(MockFsTest, walkFollowsDotAndDotDot) {
+	auto maybeDir = vfs.createDirectory(vfs.rootId(), "dir", owner);
+	ASSERT_TRUE(maybeDir.isOk());
+	auto maybeSub = vfs.createDirectory(*maybeDir, "sub", owner);
+	ASSERT_TRUE(maybeSub.isOk());
+	ASSERT_TRUE(vfs.mknode(*maybeDir, "file", fsId, MockFs::dataType(), owner).isOk());
+
+	ASSERT_TRUE(vfs.parentOf(*maybeSub).isSome());
+	EXPECT_EQ(*maybeDir, *vfs.parentOf(*maybeSub));
+	EXPECT_EQ(vfs.rootId(), *vfs.parentOf(*maybeDir));
+	EXPECT_EQ(vfs.rootId(), *vfs.parentOf(vfs.rootId()));
+
+	auto walked = vfs.walk(owner, vfs.rootId(), *makePath("dir", "sub", "..", ".", "file"));
+	ASSERT_TRUE(walked.isOk());
+	EXPECT_EQ(StringView{"file"}, (*walked).name);
+
+	// '..' of the root is the root
+	auto atRoot = vfs.walk(owner, vfs.rootId(), *makePath("..", ".."));
+	ASSERT_TRUE(atRoot.isOk());
+	EXPECT_EQ(vfs.rootId(), (*atRoot).nodeId);
+}
+
+TEST_F(MockFsTest, unlinkedDirectoryHasNoParent) {
+	auto maybeDir = vfs.createDirectory(vfs.rootId(), "dir", owner);
+	ASSERT_TRUE(maybeDir.isOk());
+	ASSERT_TRUE(vfs.unlink(owner, vfs.rootId(), "dir").isOk());
+
+	EXPECT_TRUE(vfs.parentOf(*maybeDir).isNone());
 }

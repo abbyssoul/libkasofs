@@ -29,6 +29,10 @@ struct Permissions {
     static Solace::byte const WRITE = 0x2;		/* mode bit for write permission */
     static Solace::byte const EXEC  = 0x1;		/* mode bit for execute permission */
 
+    constexpr Permissions() noexcept
+        : value{0}
+    {}
+
     constexpr Permissions(Solace::byte v) noexcept
         : value{v}
     {}
@@ -43,6 +47,11 @@ struct Permissions {
 
 	Solace::byte value;
 };
+
+inline constexpr auto kPermissionNone = Permissions{};
+inline constexpr auto kPermissionReadOnly = Permissions{Permissions::READ};
+inline constexpr auto kPermissionWriteOnly = Permissions{Permissions::WRITE};
+inline constexpr auto kPermissionAll = Permissions{Permissions::READ | Permissions::WRITE | Permissions::EXEC};
 
 
 inline constexpr
@@ -114,6 +123,19 @@ inline
 void swap(FilePermissions& lhs, FilePermissions& rhs) noexcept {
 	std::swap(lhs.value, rhs.value);
 }
+
+
+// Named set of permissions for convenience
+/// Permissions for read-write for all
+inline constexpr auto kPublicSharedPermissions = FilePermissions{kPermissionAll, kPermissionAll, kPermissionAll};
+/// Permissions for read-only public access, while owner has all-access
+inline constexpr auto kPublicReadOnlyPermissions =
+	FilePermissions{kPermissionAll, kPermissionReadOnly, kPermissionReadOnly};
+/// Permissions that give exclusive read-write access to owner only
+inline constexpr auto kPrivatePermissions = FilePermissions{kPermissionAll, kPermissionNone, kPermissionNone};
+/// Persmissions for private read-only access.
+inline constexpr auto kPrivateReadonlyPermissions =
+	FilePermissions{kPermissionReadOnly, kPermissionNone, kPermissionNone};
 
 
 enum class FileTypeMask : Solace::uint16 {

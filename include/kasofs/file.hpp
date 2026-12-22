@@ -27,18 +27,24 @@ struct File {
 
 	~File();
 
-	constexpr File(struct Vfs* fs, INode::Id nodeId, INode node, Filesystem::OpenFID openId) noexcept
+	/// Constructed by Vfs::open, which pins the node: the file keeps it alive until closed.
+	constexpr File(struct Vfs* fs, INode::Id nodeId, Filesystem::OpenFID openId, Permissions op) noexcept
 		: _vfs{fs}
 		, _fid{openId}
 		, _nodeId{nodeId}
-		, _cachedNode{node}
+		, _op{op}
 	{}
+
+	File(File const&) = delete;
+	File& operator= (File const&) = delete;
 
 	constexpr File(File&& rhs) noexcept
 		: _vfs{Solace::exchange(rhs._vfs, nullptr)}
-		, _fid{Solace::exchange(rhs._fid, -1)}
+		, _fid{rhs._fid}
 		, _nodeId{rhs._nodeId}
-		, _cachedNode{rhs._cachedNode}
+		, _op{rhs._op}
+		, _readOffset{rhs._readOffset}
+		, _writeOffset{rhs._writeOffset}
 	{}
 
 	File& operator= (File&& rhs) noexcept {
@@ -50,7 +56,7 @@ struct File {
 		swap(_vfs, rhs._vfs);
 		swap(_fid, rhs._fid);
 		swap(_nodeId, rhs._nodeId);
-		swap(_cachedNode, rhs._cachedNode);
+		swap(_op, rhs._op);
 
 		swap(_readOffset, rhs._readOffset);
 		swap(_writeOffset, rhs._writeOffset);
@@ -65,25 +71,37 @@ struct File {
 	Result<size_type>
 	seekWrite(size_type offset, Filesystem::SeekDirection direction);
 
+	/// Read from the read offset. The file must be open for reading (or executing).
 	Result<size_type>
 	read(Solace::MutableMemoryView dest);
 
+	/// Write at the write offset. The file must be open for writing.
 	Result<size_type>
 	write(Solace::MemoryView src);
 
+	/// Resize the file's data. The file must be open for writing, and its driver must support resizing.
+	Result<void>
+	truncate(size_type size);
+
+	/// Current state of the file's node. Changes made through other files or the VFS are seen.
 	Result<INode> stat() const noexcept;
 
-	void flush();
+	/// Nodes are updated as each operation completes: there is nothing to flush.
+	void flush() noexcept {}
 
 	Result<INode::size_type> size() const noexcept {
 		return stat().then([](INode const& node) { return node.dataSize; });
 	}
 
 private:
+	/// Run an operation on the current node and the driver that serves it, then store the node it updated.
+	template <typename T, typename F>
+	Result<T> update(Solace::StringLiteral tag, F&& operation);
+
 	struct Vfs*				_vfs;
 	Filesystem::OpenFID		_fid;
 	INode::Id				_nodeId;
-	INode					_cachedNode;
+	Permissions				_op;
 
 	size_type				_readOffset{0};
 	size_type				_writeOffset{0};

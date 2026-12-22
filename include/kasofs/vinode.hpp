@@ -16,6 +16,8 @@
 
 #include "permissions.hpp"
 
+#include <solace/utils.hpp>  // mv
+
 
 namespace kasofs {
 
@@ -74,8 +76,8 @@ public:
 	constexpr INode(VfsNodeType minor, User user, FilePermissions perms) noexcept
 		: fsTypeId{0}
 		, nodeTypeId{minor}
-		, owner{std::move(user)}
-		, permissions{std::move(perms)}
+		, owner{Solace::mv(user)}
+		, permissions{Solace::mv(perms)}
 	{
 	}
 

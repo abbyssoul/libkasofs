@@ -22,6 +22,7 @@ uint32 nodeEpochTime() noexcept {
 	return time(nullptr);
 }
 
+
 kasofs::Result<INode>
 RamFS::createNode(NodeType type, User owner, FilePermissions perms) {
 	if (kNodeType != type) {
@@ -33,7 +34,7 @@ RamFS::createNode(NodeType type, User owner, FilePermissions perms) {
 	node.vfsData = nextId();
 	node.atime = nodeEpochTime();
 	node.mtime = nodeEpochTime();
-	_dataStore.emplace(node.vfsData, Buffer{});
+	_dataStore.emplace(node.vfsData, ByteBuffer{});
 
 	return mv(node);
 }
@@ -142,6 +143,24 @@ RamFS::close(OpenFID, INode& node) {
 	if (!isRamNode(node)) {
 		return makeError(GenericError::NXIO, "RamFs::close");
 	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+RamFS::truncate(OpenFID, INode& node, size_type size) {
+	if (!isRamNode(node)) {
+		return makeError(GenericError::NXIO, "RamFs::truncate");
+	}
+
+	auto it = _dataStore.find(node.vfsData);
+	if (it == _dataStore.end())
+		return makeError(GenericError::BADF, "RamFs::truncate");
+
+	it->second.resize(size);  // New bytes, if any, are zeros
+	node.dataSize = size;
+	node.mtime = nodeEpochTime();
 
 	return Ok();
 }

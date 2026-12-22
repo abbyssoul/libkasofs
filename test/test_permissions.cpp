@@ -76,6 +76,24 @@ TEST(TestVfsPermissions, r_x_r_x_r_x) {
 }
 
 
+
+
+TEST(TestVfsPermissions, constructor) {
+    EXPECT_EQ(FilePermissions(Permissions{Permissions::WRITE}, Permissions{0}, Permissions{0}), FilePermissions{0200});
+    EXPECT_EQ(FilePermissions(Permissions{Permissions::READ}, Permissions{0}, Permissions{0}), FilePermissions{0400});
+    EXPECT_EQ(FilePermissions(Permissions{Permissions::READ | Permissions::WRITE}, Permissions{0}, Permissions{0}),
+              FilePermissions{0600});
+
+    EXPECT_EQ(FilePermissions(Permissions{0}, Permissions{0}, Permissions{Permissions::WRITE}), FilePermissions{0002});
+    EXPECT_EQ(FilePermissions(Permissions{Permissions::READ}, Permissions{0}, Permissions{Permissions::READ}),
+              FilePermissions{0404});
+    EXPECT_EQ(FilePermissions(Permissions{Permissions::WRITE},
+                              Permissions{Permissions::READ | Permissions::WRITE},
+                              Permissions{Permissions::EXEC}),
+              FilePermissions{0261});
+}
+
+
 TEST(TestVfsPermissions, can) {
     EXPECT_TRUE(FilePermissions{0555}.group().can(Permissions::READ | Permissions::EXEC));
     EXPECT_FALSE(FilePermissions{0555}.group().can(Permissions::READ | Permissions::WRITE));

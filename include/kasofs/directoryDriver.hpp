@@ -18,10 +18,16 @@
 #include "fs.hpp"
 
 
+#include <string>  // std::string
 #include <unordered_map>
 
 
 namespace kasofs {
+
+/// Default set of permissions a directory is created wiht.
+inline constexpr auto kDefaultDirectoryPermissions =
+	FilePermissions{kPermissionAll, kPermissionReadOnly, kPermissionReadOnly};
+
 
 /**
  * Directory entry - helper struct to represent a directory entry: Key and Value
@@ -103,7 +109,7 @@ struct DirFs final : public Filesystem {
 
 
 	FilePermissions defaultFilePermissions(NodeType) const noexcept override {
-		return FilePermissions{0666};
+		return kDefaultDirectoryPermissions;
 	}
 
 	auto open(INode&, Permissions op) -> Result<OpenFID> override;
@@ -124,6 +130,10 @@ struct DirFs final : public Filesystem {
 
 	Solace::Optional<Entry>
 	lookup(INode const& dirNode, Solace::StringView name) const noexcept;
+
+	/// Find a link to the given node in the directory. With several links to the node, any one of them.
+	Solace::Optional<Entry>
+	findEntry(INode const& dirNode, INode::Id nodeId) const noexcept;
 
 	size_type
 	countEntries(INode const& dirNode) const noexcept;

@@ -22,94 +22,129 @@ using namespace Solace;
 
 
 File::~File() {
-	if (_vfs) {
-		_vfs->findFs(_cachedNode.fsTypeId)
-				.flatMap([this](Filesystem* fs) -> Optional<Unit> {
-					fs->close(_fid, _cachedNode);
-					_vfs->updateNode(_nodeId, _cachedNode);
-					return none;
-				 });
+	if (!_vfs) {  // Moved from
+		return;
 	}
+
+	if (auto maybeNode = _vfs->liveNode(_nodeId)) {
+		auto node = *maybeNode;
+		if (auto maybeFs = _vfs->findFsOf(node)) {
+			(*maybeFs)->close(_fid, node);  // Nothing is left to report a close error to
+			_vfs->updateNode(_nodeId, node);
+		}
+	}
+
+	_vfs->unpinNode(_nodeId);  // Destroys the node if it was unlinked while open
 }
 
-void File::flush() {
-	if (_vfs) {
-		_vfs->updateNode(_nodeId, _cachedNode);
+
+template <typename T, typename F>
+kasofs::Result<T>
+File::update(StringLiteral tag, F&& operation) {
+	if (!_vfs)
+		return makeError(GenericError::NODEV, tag);
+
+	auto maybeNode = _vfs->liveNode(_nodeId);
+	if (!maybeNode) {
+		return makeError(GenericError::BADF, tag);
 	}
+
+	auto node = *maybeNode;
+	auto maybeFs = _vfs->findFsOf(node);
+	if (!maybeFs) {
+		return makeError(GenericError::NXIO, tag);
+	}
+
+	kasofs::Result<T> result = operation(**maybeFs, node);
+	if (result) {
+		_vfs->updateNode(_nodeId, node);
+	}
+
+	return result;
 }
 
 
 kasofs::Result<INode>
 File::stat() const noexcept {
-	return kasofs::Result<INode>{types::okTag, _cachedNode};
+	if (!_vfs)
+		return makeError(GenericError::NODEV, "File::stat");
+
+	auto maybeNode = _vfs->liveNode(_nodeId);
+	if (!maybeNode) {
+		return makeError(GenericError::BADF, "File::stat");
+	}
+
+	return kasofs::Result<INode>{types::okTag, *maybeNode};
 }
 
 
 kasofs::Result<File::size_type>
 File::read(MutableMemoryView dest) {
-	if (!_vfs)
-		return makeError(GenericError::NODEV, "File::read");
-
-	auto maybeFs = _vfs->findFs(_cachedNode.fsTypeId);
-	if (!maybeFs) {
-		return makeError(GenericError::NXIO, "File::read");
+	if (!_op.can(Permissions::READ) && !_op.can(Permissions::EXEC)) {
+		return makeError(GenericError::BADF, "File::read: not open for reading");
 	}
 
-	return (*maybeFs)->read(_fid, _cachedNode, _readOffset, dest)
-			.then([this](File::size_type byteTransferred) {
-				_vfs->updateNode(_nodeId, _cachedNode);
-				_readOffset += byteTransferred;
-
-				return byteTransferred;
-			});
+	return update<size_type>("File::read", [this, dest](Filesystem& fs, INode& node) {
+		return fs.read(_fid, node, _readOffset, dest)
+				.then([this](size_type bytesTransferred) {
+					_readOffset += bytesTransferred;
+					return bytesTransferred;
+				});
+	});
 }
 
 
 kasofs::Result<File::size_type>
 File::write(MemoryView src) {
-	if (!_vfs)
-		return makeError(GenericError::NODEV, "File::write");
-
-	auto maybeFs = _vfs->findFs(_cachedNode.fsTypeId);
-	if (!maybeFs) {
-		return makeError(GenericError::NXIO, "File::write");
+	if (!_op.can(Permissions::WRITE)) {
+		return makeError(GenericError::BADF, "File::write: not open for writing");
 	}
 
-	return (*maybeFs)->write(_fid, _cachedNode, _writeOffset, src)
-			.then([this](File::size_type byteTransferred) {
-				_vfs->updateNode(_nodeId, _cachedNode);
-				_writeOffset += byteTransferred;
+	return update<size_type>("File::write", [this, src](Filesystem& fs, INode& node) {
+		return fs.write(_fid, node, _writeOffset, src)
+				.then([this, &node](size_type bytesTransferred) {
+					_writeOffset += bytesTransferred;
+					node.version += 1;  // Content changed
+					return bytesTransferred;
+				});
+	});
+}
 
-				return byteTransferred;
-			});
+
+kasofs::Result<void>
+File::truncate(size_type size) {
+	if (!_op.can(Permissions::WRITE)) {
+		return makeError(GenericError::BADF, "File::truncate: not open for writing");
+	}
+
+	return update<void>("File::truncate", [this, size](Filesystem& fs, INode& node) {
+		return fs.truncate(_fid, node, size)
+				.then([&node]() {
+					node.version += 1;  // Content changed
+				});
+	});
 }
 
 
 kasofs::Result<File::size_type>
 File::seekRead(size_type offset, Filesystem::SeekDirection direction) {
-	auto maybeFs = _vfs->findFs(_cachedNode.fsTypeId);
-	if (!maybeFs) {
-		return makeError(GenericError::NXIO, "File::seekWrite");
-	}
-
-	return (*maybeFs)->seek(_fid, _cachedNode, offset, direction)
-			.then([this](File::size_type pos) {
-				_readOffset = pos;
-				return _readOffset;
-			});
+	return update<size_type>("File::seekRead", [this, offset, direction](Filesystem& fs, INode& node) {
+		return fs.seek(_fid, node, offset, direction)
+				.then([this](size_type pos) {
+					_readOffset = pos;
+					return _readOffset;
+				});
+	});
 }
 
 
 kasofs::Result<File::size_type>
 File::seekWrite(size_type offset, Filesystem::SeekDirection direction) {
-	auto maybeFs = _vfs->findFs(_cachedNode.fsTypeId);
-	if (!maybeFs) {
-		return makeError(GenericError::NXIO, "File::seekWrite");
-	}
-
-	return (*maybeFs)->seek(_fid, _cachedNode, offset, direction)
-			.then([this](File::size_type pos) {
-				_writeOffset = pos;
-				return _writeOffset;
-			});
+	return update<size_type>("File::seekWrite", [this, offset, direction](Filesystem& fs, INode& node) {
+		return fs.seek(_fid, node, offset, direction)
+				.then([this](size_type pos) {
+					_writeOffset = pos;
+					return _writeOffset;
+				});
+	});
 }

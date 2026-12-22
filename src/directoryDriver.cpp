@@ -10,7 +10,7 @@
 
 #include <solace/posixErrorDomain.hpp>
 
-#include <functional>  // find_if
+#include <algorithm>  // std::find_if
 
 
 using namespace kasofs;
@@ -23,7 +23,7 @@ VfsNodeType const DirFs::kNodeType{0};
 namespace kasofs {  // to make sure ADL works
 
 inline
-bool operator== (std::string const& s, StringView const& sview) noexcept {
+bool operator== (std::string const& s, StringView sview) noexcept {
 	return sview.equals(StringView(s.data(), s.size()));
 }
 
@@ -155,6 +155,26 @@ DirFs::removeEntry(INode& dirNode, StringView name) {
 	}
 
 	return removedId;
+}
+
+
+Optional<Entry>
+DirFs::findEntry(INode const& dirNode, INode::Id nodeId) const noexcept {
+	if (!isDirectoryNode(dirNode)) {
+		return none;
+	}
+
+	auto it = _adjacencyList.find(dirNode.vfsData);
+	if (it == _adjacencyList.end())
+		return none;
+
+	auto const& entries = it->second;
+	auto entryIt = std::find_if(entries.begin(), entries.end(),
+								[nodeId](Entries::value_type const& e) { return e.second == nodeId; });
+
+	return (entryIt == entries.end())
+			? none
+			: Optional<Entry>{in_place, as_string_view(entryIt->first), entryIt->second};
 }
 
 

@@ -1,17 +1,52 @@
 libkasofs
 ==================
-[![TravisCI][travis-shield]][travis-link]
+[![CI][ci-shield]][ci-link]
 [![License][license-shield]][license-link]
 
-[travis-shield]: https://travis-ci.org/abbyssoul/libkasofs.png?branch=master
-[travis-link]: https://travis-ci.org/abbyssoul/libkasofs
+[ci-shield]: https://github.com/abbyssoul/libkasofs/actions/workflows/ci.yml/badge.svg
+[ci-link]: https://github.com/abbyssoul/libkasofs/actions/workflows/ci.yml
 [license-shield]: https://img.shields.io/badge/License-Apache%202.0-blue.svg
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
-Virtual File System
+# Virtual File System
+KasoFS is the virtual file system behind [libapsio](https://github.com/abbyssoul/libapsio), the reference
+[9P](http://9p.io/sys/man/5/intro) file server built on [libstyxe](https://github.com/abbyssoul/libstyxe).
+It provides the file tree that a 9P server exposes; it knows nothing about the protocol or I/O, so it can be used
+and tested on its own.
+
+- **A tree of nodes.** A `Vfs` holds inodes and the directory entries that link them. Paths are walked from a
+  root, checking each directory's permissions for the requesting `User`.
+- **Pluggable drivers.** A node's content is served by the filesystem driver it was created with. Drivers are
+  registered with `Vfs::registerFilesystem<Driver>(...)`; directories are a built-in driver and
+  [`RamFS`](include/kasofs/extras/ramfsDriver.hpp) keeps file content in memory.
+- **Node lifetime.** A node lives while it is linked into the tree or in use, such as by an open `File`: a file
+  that is unlinked while open stays readable until it is closed, as on Unix. Then its driver destroys it.
+  Node ids are never reused, so an id that outlived its node does not resolve to another one.
+- **Files see the current node.** A `File` reads its node's state on each operation, so changes made through the
+  VFS or other files are seen, and closing a file does not undo them. `File::truncate` resizes a file's data when
+  its driver supports it, as `RamFS` does.
+- **Paths.** `Vfs::walk` follows `.` and `..`. A directory's parent is the directory it was first linked into;
+  the root is its own parent.
+- **Unix permissions.** Each node has an owner, a group and `rwx` permissions, checked when the tree is walked,
+  a node is opened and a name is unlinked or renamed.
+- **Errors are values.** Every operation returns `Result<T, Error>` with a POSIX error code.
+
+Note: unlike libsolace, the `Vfs` uses standard containers for its node table and driver registry, so they
+allocate as the tree grows.
 
 # Using this library
-TBD
+
+```cpp
+#include <kasofs/kasofs.hpp>
+#include <kasofs/extras/ramfsDriver.hpp>
+
+auto vfs = kasofs::Vfs{owner};
+auto const ramFs = vfs.registerFilesystem<kasofs::RamFS>(4096);  // Driver for in-memory files
+auto const dir = vfs.createDirectory(vfs.rootId(), "ram", owner);
+auto const file = vfs.mknode(*dir, "notes", *ramFs, kasofs::RamFS::kNodeType, owner);
+```
+
+See [examples/ram_vfs.cpp](examples/ram_vfs.cpp), and libapsio's `mock-9p` example to serve a tree over 9P.
 
 
 # Building
@@ -24,8 +59,8 @@ In order to build this project following tools must be present in the system:
 * cpplint (for static code analysis in addition to cppcheck)
 * valgrind (for runtime code quality verification)
 
-This project is using C++17 features extensively. The minimal tested/required version of gcc is gcc-7.
-[CI](https://travis-ci.org/abbyssoul/libkasofs) is using clang-6 and gcc-7.
+The code builds as C++17 through C++23. [CI](.github/workflows/ci.yml) builds and tests it on Linux (x86_64 and
+arm64, GCC and Clang), macOS (arm64 and x86_64) and Windows (MSVC, experimental), like libsolace.
 To install build tools on Debian based Linux distribution:
 ```shell
 sudo apt-get update -qq
@@ -33,8 +68,16 @@ sudo apt-get install cmake git doxygen python-pip valgrind ggcov
 sudo pip install cpplint
 ```
 
-The library has single external dependency: [libsolace](https://github.com/abbyssoul/libsolace) managed via [conan package manager](https://conan.io/).
-Make sure [conan is installed](https://docs.conan.io/en/latest/installation.html) on your system in order to build the project.
+The library has a single external dependency [libsolace](https://github.com/abbyssoul/libsolace) managed via [Conan package manager](https://conan.io/).
+Make sure [conan is installed](https://docs.conan.io/2/installation.html) on your system in order to build the project.
+
+The build uses [Conan 2](https://docs.conan.io/2/installation.html). libsolace are not on ConanCenter in their
+current form, so export their recipes into the Conan cache once before the first build:
+```shell
+bash ci/export-deps.sh                 # clones the dependencies into build/deps
+DEPS_SOURCE=.. bash ci/export-deps.sh  # or uses sibling checkouts
+```
+To build and test the Conan package itself: `conan create . --build=missing`.
 
 
 ## Building the project

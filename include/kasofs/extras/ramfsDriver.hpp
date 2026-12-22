@@ -8,7 +8,7 @@
 */
 /*******************************************************************************
  * KasoFS: Virtual filesystem
- *	@file		vfs.hpp
+ *	@file		extras/ramfsDriver.hpp
  ******************************************************************************/
 #pragma once
 #ifndef KASOFS_RAMFS_DRIVER_HPP
@@ -35,7 +35,7 @@ struct RamFS final : public kasofs::Filesystem {
 	{}
 
 	// Filesystem interface
-	kasofs::FilePermissions defaultFilePermissions(NodeType) const noexcept override { return {0644}; }
+	FilePermissions defaultFilePermissions(NodeType) const noexcept override { return { 0644 }; }
 
 	kasofs::Result<kasofs::INode>
 	createNode(NodeType type, kasofs::User owner, kasofs::FilePermissions perms) override;
@@ -59,19 +59,22 @@ struct RamFS final : public kasofs::Filesystem {
 	kasofs::Result<void>
 	close(OpenFID streamId, kasofs::INode& node) override;
 
+	kasofs::Result<void>
+	truncate(OpenFID streamId, kasofs::INode& node, size_type size) override;
+
 	static bool isRamNode(INode const& node) noexcept {
 		return (kNodeType == node.nodeTypeId);
 	}
 
 protected:
-	using DataId = kasofs::INode::VfsData;
-	using Buffer = std::vector<Solace::byte>;
+	using DataId = INode::VfsData;
+	using ByteBuffer = std::vector<Solace::byte>;
 
 	DataId nextId() noexcept { return _idBase++; }
 
 private:
-	DataId								_idBase{0};
-	std::unordered_map<DataId, Buffer>	_dataStore;
+	DataId									_idBase{0};
+	std::unordered_map<DataId, ByteBuffer>	_dataStore;
 };
 
 

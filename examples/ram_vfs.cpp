@@ -32,25 +32,21 @@ using namespace kasofs;
 using namespace Solace;
 
 
-static constexpr StringLiteral      kAppName = "ram_vfs";
-static const Version                kAppVersion = Version(0, 0, 1, "dev");
+static constexpr auto	kAppName = StringLiteral{"ram_vfs"};
+static auto const		kAppVersion = Version{0, 0, 1, "dev"};
 
 
 namespace /*anonymous*/ {
-
-kasofs::User
-getSystemUser() noexcept {
-	return {getuid(), getgid()};
-}
+	
+/// Helper function to create a user object using real UID of the running process.
+auto getSystemUser() noexcept { return User{ getuid(), getgid() }; }
 
 }  // anonymous namespace
 
 
 int main(int argc, const char **argv) {
-	// Get current proc user.
-	auto currentUser = getSystemUser();
-	// Create VFS
-	auto vfs = kasofs::Vfs{currentUser, kasofs::FilePermissions{0777}};
+	auto currentUser = getSystemUser();  // Get ID of the current user running this executable.
+	auto vfs = Vfs{currentUser};  // Create main VFS object
 
 	// Register RamVFS driver
 	auto maybeRamFsDriverId = vfs.registerFilesystem<RamFS>(4096);
@@ -75,5 +71,5 @@ int main(int argc, const char **argv) {
 	}
 
 
-    return EXIT_SUCCESS;
+	return EXIT_SUCCESS;
 }

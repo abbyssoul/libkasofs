@@ -24,13 +24,14 @@
 #include <solace/error.hpp>
 #include <solace/posixErrorDomain.hpp>
 #include <solace/path.hpp>
+#include <solace/utils.hpp>  // mv, fwd
 
+#include <memory>  // std::unique_ptr
 #include <vector>
 #include <unordered_map>
 
 
 namespace kasofs {
-
 
 
 /**
@@ -78,31 +79,33 @@ struct Vfs {
 	static Solace::StringLiteral const kThisDir;
 	static Solace::StringLiteral const kParentDir;
 
-    using size_type = std::vector<INode>::size_type;
+	using size_type = std::vector<INode>::size_type;
 
-    /**
-     * Descriptor of a mounted vfs
-     */
-    struct Mount {
+	/**
+	 * Descriptor of a mounted vfs
+	 */
+	struct Mount {
 		constexpr Mount(VfsId fsId, INode::Id nodeId) noexcept
-            : vfsIndex{fsId}
-            , mountingPoint{nodeId}
-        {}
+			: vfsIndex{fsId}
+			, mountingPoint{nodeId}
+		{}
 
 		VfsId			vfsIndex;
 		INode::Id		mountingPoint;
-    };
+	};
 
 
 public:
 
-    Vfs(Vfs const&) = delete;
-    Vfs& operator= (Vfs const&) = delete;
+	Vfs(Vfs const&) = delete;
+	Vfs& operator= (Vfs const&) = delete;
 
-    Vfs(User rootOwner, FilePermissions rootPerms);
+	Vfs(
+		User rootOwner,
+		FilePermissions rootPerms = kDefaultDirectoryPermissions);
 
-    Vfs(Vfs&&) = default;
-    Vfs& operator= (Vfs&&) noexcept = default;
+	Vfs(Vfs&&) = default;
+	Vfs& operator= (Vfs&&) noexcept = default;
 
 	/////////////////////////////////////////////////////////////
 	/// Index management
@@ -112,10 +115,10 @@ public:
 
 	/**
 	 * Get number of nodes in this VFS
-	 * @return Number of nodes in the index
+	 * @return Number of nodes linked into the tree. An unlinked node that is still open is not counted.
 	 */
 	size_type size() const noexcept {
-		return _index.size();
+		return _nodeCount;
 	}
 
 
@@ -136,9 +139,9 @@ public:
 	updateNode(INode::Id id, INode inode);
 
 
-    /////////////////////////////////////////////////////////////
-    /// VFS management
-    /////////////////////////////////////////////////////////////
+	/////////////////////////////////////////////////////////////
+	/// VFS management
+	/////////////////////////////////////////////////////////////
 
 	/**
 	 * Register a new type of FS
@@ -146,10 +149,10 @@ public:
 	 */
 	template<class Type, typename...Args>
 	Result<VfsId> registerFilesystem(Args&& ...args) {
-		auto fs = std::make_unique<Type>(std::forward<Args>(args)...);
+		auto fs = std::make_unique<Type>(Solace::fwd<Args>(args)...);
 
 		const auto regId = _nextId;
-		_vfs.emplace(regId, std::move(fs));
+		_vfs.emplace(regId, Solace::mv(fs));
 		_nextId += 1;
 
 		return Solace::Ok(regId);
@@ -190,71 +193,114 @@ public:
 // Result<void>
 // umount(User user, INode::Id mountingPoint);
 
-    /////////////////////////////////////////////////////////////
-    /// Graph node linking
-    /////////////////////////////////////////////////////////////
+	/////////////////////////////////////////////////////////////
+	/// Graph node linking
+	/////////////////////////////////////////////////////////////
 
-    /**
-     * Create a named link from inode A to inode B
-     * @param user A user owner of the link. Note: this user must have write permission to the A inode where the link is added.
-     * @param name Name of the link. Directory entry name to identify inode B in A.
-     * @param from The index of the directory node to link to B
-     * @param to The index of the link target
-     * @return Result<void> on success or an error.
-     *
-     * @note User must have write permission to the A node in order to link it to B.
+	/**
+	 * Create a named link from inode A to inode B
+	 * @param user A user owner of the link. Note: this user must have write permission to the A inode where the link is added.
+	 * @param name Name of the link. Directory entry name to identify inode B in A.
+	 * @param from The index of the directory node to link to B
+	 * @param to The index of the link target
+	 * @return Result<void> on success or an error.
+	 *
+	 * @note User must have write permission to the A node in order to link it to B.
 	 * @note The link created does not change ownership or access permissions of linked-to node.
-     *
+	 *
 	 * @note It is NOT an error to create multiple links to the same node B with different names.
-     */
+	 */
 	Result<void>
 	link(User user, Solace::StringView name, INode::Id from, INode::Id to);
 
-    /**
-     * Unlink given name from the given node
-     * @param user Credentials of the user performing the operation. Note: User must have write permission to the from node.
+	/**
+	 * Unlink given name from the given node
+	 * @param user Credentials of the user performing the operation. Note: User must have write permission to the from node.
 	 * @param from Directory NodeID to remove a link from.
-     * @param name Name of the link to remove.
-     * @return Void or error.
+	 * @param name Name of the link to remove.
+	 * @return Void or error.
 	 *
 	 * @note User must have write permission to the node to unlink name from it.
 	 */
 	Result<void>
 	unlink(User user, INode::Id from, Solace::StringView name);
 
+	/**
+	 * Rename a link in a directory. The node it points to is not changed, so a non-empty directory can be renamed.
+	 * @param user Credentials of the user performing the operation. Note: User must have write permission to the dir.
+	 * @param dir Directory NodeID that holds the link.
+	 * @param from Current name of the link.
+	 * @param to New name of the link. It must not exist in the directory.
+	 * @return Void or error: NOENT if there is no link 'from', EXIST if a link 'to' exists already.
+	 */
+	Result<void>
+	rename(User user, INode::Id dir, Solace::StringView from, Solace::StringView to);
+
+	/**
+	 * @brief Find directory entry in the given inode. No permissions are checked.
+	 * @param dirNodeId Id of the Node to search link from.
+	 * @param name Name of the link to find.
+	 * @return Either an entry record or none. The entry's name is owned by the directory and stays valid until
+	 * the link is removed or renamed.
+	 */
+	Solace::Optional<Entry>
+	lookup(INode::Id dirNodeId, Solace::StringView name) const noexcept;
+
+	/**
+	 * @brief Find the link to a node in the given directory, by the node's id. No permissions are checked.
+	 * A client that holds on to a node can find its current name this way, even after the link was renamed.
+	 * @param dirNodeId Id of the directory to search.
+	 * @param nodeId Id of the node linked to. With several links to it in the directory, any one of them is found.
+	 * @return Either an entry record or none. The entry's name is owned by the directory, @see lookup.
+	 */
+	Solace::Optional<Entry>
+	entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept;
+
+	/**
+	 * Parent of a directory: the directory it was first linked into. The root is its own parent.
+	 * @return The parent's id, or none if the node is not a linked directory.
+	 */
+	Solace::Optional<INode::Id>
+	parentOf(INode::Id dirNodeId) const noexcept;
+
 
 	template<typename P, typename F>
 	Result<Entry>
 	walk(User user, INode::Id rootId, P const& path, F&& f) const {
-        auto maybeNode = nodeById(rootId);
-        if (!maybeNode) {   // Valid file id required to start the walk
+		auto maybeNode = nodeById(rootId);
+		if (!maybeNode) {   // Valid file id required to start the walk
 			return makeError(Solace::GenericError::BADF , "walk");
-        }
+		}
 
-        auto resultingEntry = Entry{kThisDir, rootId};
+		auto resultingEntry = Entry{kThisDir, rootId};
 		for (auto pathSegment : path) {
 			INode node = *maybeNode;
 			if (!node.userCan(user, Permissions::READ)) {
 				return makeError(Solace::GenericError::PERM, "walk");
-            }
+			}
 
-			auto maybeEntry = lookup(resultingEntry.nodeId, pathSegment);
-            if (!maybeEntry) {
+			// '.' is the directory itself and '..' its parent: the root is its own parent.
+			auto maybeEntry = kThisDir.equals(pathSegment)
+					? Solace::Optional<Entry>{Entry{kThisDir, resultingEntry.nodeId}}
+					: kParentDir.equals(pathSegment)
+					  ? parentOf(resultingEntry.nodeId).map([](INode::Id id) { return Entry{kParentDir, id}; })
+					  : lookup(resultingEntry.nodeId, pathSegment);
+			if (!maybeEntry) {
 				return makeError(Solace::GenericError::NOENT, "walk");
-            }
+			}
 
 			resultingEntry = maybeEntry.move();
-            maybeNode = nodeById(resultingEntry.nodeId);
-            if (!maybeNode) {  // FIXME: It is fs consistency error if entry.index does not exist. Must be hadled here.
+			maybeNode = nodeById(resultingEntry.nodeId);
+			if (!maybeNode) {  // FIXME: It is fs consistency error if entry.index does not exist. Must be hadled here.
 				return makeError(Solace::GenericError::NXIO, "walk");
-            }
+			}
 
 			// Invoke the callback handler
 			f(resultingEntry, *maybeNode);
-        }
+		}
 
 		return Result<Entry>{Solace::types::okTag, Solace::in_place, resultingEntry};
-    }
+	}
 
 	auto walk(User user, INode::Id rootId, Solace::Path const& path) const {
 		return walk(user, rootId, path, [](Entry const&, INode const&){});
@@ -291,9 +337,10 @@ public:
 	 * @return Either an entry record or none.
 	 */
 	Result<INode::Id>
-	createDirectory(INode::Id where, Solace::StringView name, User user, FilePermissions perms = {0666});
+	createDirectory(INode::Id where, Solace::StringView name, User user,
+					FilePermissions perms = kDefaultDirectoryPermissions);
 
-    /// Return iterator for directory's entries of the give dirNode
+	/// Return iterator for directory's entries of the give dirNode
 	Result<EntriesEnumerator>
 	enumerateDirectory(User user, INode::Id dirId);
 
@@ -309,37 +356,57 @@ public:
 
 protected:
 
-	/**
-     * @brief Find directory entry in the given inode.
-     * @param dirNodeId Id of the Node to search link from.
-     * @param name Name of the link to find.
-     * @return Either an entry record or none.
-     */
-    Solace::Optional<Entry>
-	lookup(INode::Id dirNodeId, Solace::StringView name) const noexcept;
-
+	/// Driver that serves the node. Directories are served by this VFS's own directory driver.
 	Solace::Optional<Filesystem*>
-	findFsOf(INode const& vnode) const noexcept {
-		return findFs(vnode.fsTypeId);
-	}
+	findFsOf(INode const& vnode) const noexcept;
 
 	/// Create unlinked node
 	Result<INode::Id>
 	createUnlinkedNode(VfsId type, VfsNodeType nodeType, User owner, FilePermissions perms, FilePermissions dirPerms);
 
+	/// Remove a link to the node. A node without links or pins is destroyed.
 	void
 	releaseNode(INode::Id id) noexcept;
 
+	/// Add a link to the node.
 	void
 	addNodeLink(INode::Id id) noexcept;
 
+	/**
+	 * Keep a node alive while it is used, such as by an open file, even if its last link is removed.
+	 * Unlike a link, a pin does not make the node visible.
+	 */
+	void
+	pinNode(INode::Id id) noexcept;
+
+	/// Release a pin. A node without links or pins is destroyed.
+	void
+	unpinNode(INode::Id id) noexcept;
+
+	/// A node that exists, linked or not. @see nodeById for linked nodes only.
+	Solace::Optional<INode>
+	liveNode(INode::Id id) const noexcept;
+
+	/// Destroy the node if it has neither links nor pins.
+	void
+	destroyIfUnused(INode::Id id) noexcept;
+
 	friend struct EntriesEnumerator;
+	friend struct File;
 
 private:
 
+	/**
+	 * A slot of the node index. Slots are never removed, so that node ids, which are slot indices, stay valid:
+	 * a destroyed node's slot is marked dead and its id no longer resolves.
+	 */
 	struct INodeEntry {
-		Solace::uint32		gen;				//!< VFS generation of node.
+		Solace::uint32		gen;  //!< VFS generation of node.
 		INode				inode;
+		Solace::uint32		pins{0};  //!< Users, such as open files, that keep the node alive.
+		bool				isLive{true};  //!< False once the node was destroyed.
+		bool				hasParent{false};  //!< A directory that is linked into another one.
+		INode::Id			parent{0, 0};  //!< The directory a directory was first linked into.
 
 		constexpr INodeEntry(Solace::uint32 generation, INode node) noexcept
 			: gen{generation}
@@ -347,16 +414,23 @@ private:
 		{}
 	};
 
-    /// Index nodes are vertices of a graph: e.g all addressable nodes
+	INodeEntry*
+	liveEntry(INode::Id id) noexcept;
+
+	INodeEntry const*
+	liveEntry(INode::Id id) const noexcept;
+
+	/// Index nodes are vertices of a graph: e.g all addressable nodes
 	std::vector<INodeEntry>		_index;
 	DirFs						_directories;
 
-	Solace::uint32				_genCount{0};				//!< VFS generation of node.
+	Solace::uint32				_genCount{0};  //!< VFS generation of node.
+	size_type					_nodeCount{0};  //!< Number of linked nodes.
 
-    /// Mounted filesystems
+	/// Mounted filesystems
 //    std::vector<Mount> mounts;
 
-    /// Registered virtual filesystems
+	/// Registered virtual filesystems
 	VfsId _nextId{0};
 	std::unordered_map<VfsId, std::unique_ptr<Filesystem>> _vfs;
 };
