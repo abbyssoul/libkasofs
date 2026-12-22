@@ -65,9 +65,18 @@ struct File {
 	}
 
 
+	/**
+	 * Move the read offset. It is separate from the write offset.
+	 * @param offset Distance to move forward. There is no way to express a move back: seek from the start instead.
+	 * @param direction Where to move from: the start of the file, or the current read offset.
+	 * @return The new read offset, or an error, such as Overflow, that leaves it as it was.
+	 * @note An offset past the end of the file is valid, and offsets stay when the file is truncated. What a read or a
+	 * write does there is up to the driver, @see Filesystem.
+	 */
 	Result<size_type>
 	seekRead(size_type offset, Filesystem::SeekDirection direction);
 
+	/// Move the write offset, @see seekRead.
 	Result<size_type>
 	seekWrite(size_type offset, Filesystem::SeekDirection direction);
 
@@ -101,6 +110,10 @@ private:
 	/// Run an operation on the current node and the driver that serves it, then store the node it updated.
 	template <typename T, typename F>
 	Result<T> update(Solace::StringLiteral tag, F&& operation);
+
+	/// Move one of the offsets.
+	Result<size_type>
+	seekFrom(size_type& cursor, size_type offset, Filesystem::SeekDirection direction, Solace::StringLiteral tag);
 
 	struct Vfs*				_vfs;
 	Filesystem::OpenFID		_fid;

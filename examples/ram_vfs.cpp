@@ -49,7 +49,7 @@ int main(int argc, const char **argv) {
 	auto vfs = Vfs{currentUser};  // Create main VFS object
 
 	// Register RamVFS driver
-	auto maybeRamFsDriverId = vfs.registerFilesystem<RamFS>(4096);
+	auto maybeRamFsDriverId = vfs.registerFilesystem<RamFS>(1024 * 1024);
 	if (!maybeRamFsDriverId) {
 		std::cerr << "Failed to register RAM fs driver: " << maybeRamFsDriverId.getError() << '\n';
 		return EXIT_FAILURE;

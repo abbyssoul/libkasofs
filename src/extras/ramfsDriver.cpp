@@ -10,6 +10,9 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <new>  // std::bad_alloc
+#include <stdexcept>  // std::length_error
+
 
 using namespace kasofs;
 using namespace Solace;
@@ -46,7 +49,12 @@ RamFS::destroyNode(INode& node) {
 		return makeError(GenericError::NXIO, "RamFs::destroyNode");
 	}
 
-	_dataStore.erase(node.vfsData);
+	auto const it = _dataStore.find(node.vfsData);
+	if (it != _dataStore.end()) {
+		_totalSize -= it->second.size();
+		_dataStore.erase(it);
+	}
+
 	return Ok();
 }
 
@@ -74,8 +82,8 @@ RamFS::read(OpenFID, INode& node, size_type offset, MutableMemoryView dest) {
 		return makeError(GenericError::BADF, "RamFS::read");
 
 	auto& buffer = it->second;
-	if (offset > buffer.size())
-		return makeError(BasicError::Overflow, "RamFS::read");
+	if (offset >= buffer.size())
+		return Ok(size_type{0});
 
 	auto data = wrapMemory(buffer.data() + offset, buffer.size() - offset).slice(0, dest.size());
 	auto isOk = dest.write(data);
@@ -84,6 +92,35 @@ RamFS::read(OpenFID, INode& node, size_type offset, MutableMemoryView dest) {
 	}
 
 	return Ok(data.size());
+}
+
+
+kasofs::Result<void>
+RamFS::resize(ByteBuffer& buffer, size_type newSize, StringLiteral tag) {
+	auto const oldSize = size_type{buffer.size()};
+	if (newSize > oldSize) {
+		if (newSize > _limits.maxFileSize) {
+			return makeError(GenericError::FBIG, tag);
+		}
+		if (_totalSize > _limits.maxTotalSize || newSize - oldSize > _limits.maxTotalSize - _totalSize) {
+			return makeError(GenericError::NOSPC, tag);
+		}
+	}
+
+	try {
+		buffer.resize(static_cast<ByteBuffer::size_type>(newSize));  // New bytes, if any, are zeros
+	} catch (std::bad_alloc const&) {
+		return makeError(GenericError::NOMEM, tag);
+	} catch (std::length_error const&) {
+		return makeError(GenericError::FBIG, tag);
+	}
+
+	_totalSize = _totalSize - oldSize + newSize;
+	if (buffer.capacity() / 2 > buffer.size()) {  // Or memory use could stay at the peak size of every file
+		buffer.shrink_to_fit();
+	}
+
+	return Ok();
 }
 
 
@@ -99,15 +136,17 @@ RamFS::write(OpenFID, INode& node, size_type offset, MemoryView src) {
 		return makeError(GenericError::BADF, "RamFs::write");
 
 	auto& buffer = it->second;
-	if (offset > buffer.size())
-		return makeError(BasicError::Overflow, "RamFs::write");
+	if (src.empty())
+		return Ok(size_type{0});
+
+	if (offset > _limits.maxFileSize || src.size() > _limits.maxFileSize - offset)  // Before the sum can wrap around
+		return makeError(GenericError::FBIG, "RamFs::write");
 
 	auto const newSize = offset + src.size();
-	/// FIXME: Use fixed size pool
-	buffer.reserve(newSize);
-
 	if (buffer.size() < newSize) {
-		buffer.resize(newSize);
+		auto resized = resize(buffer, newSize, "RamFs::write");
+		if (!resized)
+			return resized.moveError();
 	}
 	auto writeResult = wrapMemory(buffer.data(), buffer.size())
 			.slice(offset, buffer.size())
@@ -129,12 +168,11 @@ RamFS::seek(OpenFID, INode& node, size_type offset, SeekDirection direction) {
 		return makeError(GenericError::NXIO, "RamFs::seek");
 	}
 
-	switch (direction) {
-	case SeekDirection::FromStart: return offset;
-	case SeekDirection::Relative: return offset;
+	if (direction != SeekDirection::FromStart) {  // Positions are kept by files, not here
+		return makeError(GenericError::INVAL, "RamFs::seek");
 	}
 
-	return offset;
+	return Ok(offset);
 }
 
 
@@ -158,7 +196,10 @@ RamFS::truncate(OpenFID, INode& node, size_type size) {
 	if (it == _dataStore.end())
 		return makeError(GenericError::BADF, "RamFs::truncate");
 
-	it->second.resize(size);  // New bytes, if any, are zeros
+	auto resized = resize(it->second, size, "RamFs::truncate");
+	if (!resized)
+		return resized.moveError();
+
 	node.dataSize = size;
 	node.mtime = nodeEpochTime();
 

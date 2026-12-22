@@ -15,6 +15,7 @@
 
 
 #include <functional>
+#include <limits>
 
 
 using namespace kasofs;
@@ -135,24 +136,29 @@ File::sync() {
 
 
 kasofs::Result<File::size_type>
-File::seekRead(size_type offset, Filesystem::SeekDirection direction) {
-	return update<size_type>("File::seekRead", [this, offset, direction](Filesystem& fs, INode& node) {
-		return fs.seek(_fid, node, offset, direction)
-				.then([this](size_type pos) {
-					_readOffset = pos;
-					return _readOffset;
+File::seekFrom(size_type& cursor, size_type offset, Filesystem::SeekDirection direction, StringLiteral tag) {
+	auto const base = (direction == Filesystem::SeekDirection::Relative) ? cursor : size_type{0};
+	if (offset > std::numeric_limits<size_type>::max() - base) {
+		return makeError(SystemErrors::Overflow, tag);
+	}
+
+	return update<size_type>(tag, [this, &cursor, position = base + offset](Filesystem& fs, INode& node) {
+		return fs.seek(_fid, node, position, Filesystem::SeekDirection::FromStart)
+				.then([&cursor](size_type pos) {
+					cursor = pos;
+					return pos;
 				});
 	});
 }
 
 
 kasofs::Result<File::size_type>
+File::seekRead(size_type offset, Filesystem::SeekDirection direction) {
+	return seekFrom(_readOffset, offset, direction, "File::seekRead");
+}
+
+
+kasofs::Result<File::size_type>
 File::seekWrite(size_type offset, Filesystem::SeekDirection direction) {
-	return update<size_type>("File::seekWrite", [this, offset, direction](Filesystem& fs, INode& node) {
-		return fs.seek(_fid, node, offset, direction)
-				.then([this](size_type pos) {
-					_writeOffset = pos;
-					return _writeOffset;
-				});
-	});
+	return seekFrom(_writeOffset, offset, direction, "File::seekWrite");
 }

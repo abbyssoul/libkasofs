@@ -51,10 +51,24 @@ struct Filesystem {
 
 	virtual auto open(INode& node, Permissions op) -> Result<OpenFID> = 0;
 
+	/**
+	 * Read data at an offset.
+	 * @return Number of bytes read: 0 at the end of the data or past it.
+	 */
 	virtual auto read(OpenFID fid, INode& node, size_type off, Solace::MutableMemoryView dest) -> Result<size_type> = 0;
 
+	/**
+	 * Write data at an offset. A driver that lets data be written past its end fills the gap with zeros.
+	 * @return Number of bytes written.
+	 */
 	virtual auto write(OpenFID fid, INode& node, size_type offset, Solace::MemoryView src) -> Result<size_type> = 0;
 
+	/**
+	 * Check a position before a file moves to it. Drivers do not keep positions: reads and writes are given theirs.
+	 * @param offset The new position.
+	 * @param direction FromStart: File works out relative positions itself, as only it knows its own.
+	 * @return The position to use.
+	 */
 	virtual auto seek(OpenFID fid, INode& node, size_type offset, SeekDirection direction) -> Result<size_type> = 0;
 
 	virtual auto close(OpenFID fid, INode& node) -> Result<void> = 0;

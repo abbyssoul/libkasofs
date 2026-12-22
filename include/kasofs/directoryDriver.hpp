@@ -18,8 +18,11 @@
 #include "fs.hpp"
 
 
+#include <solace/utils.hpp>  // exchange
+
 #include <string>  // std::string
 #include <unordered_map>
+#include <utility>  // std::swap
 
 
 namespace kasofs {
@@ -62,8 +65,11 @@ struct Link {
 };
 
 /**
- * Helper class for directory enumerator.
- * Enables easy for-each loop
+ * Entries of a directory, for use in a for-each loop. It pins the directory: even if that is unlinked, it exists for as
+ * long as the enumerator does. The VFS must outlive the enumerator, and must not be moved while there is one.
+ *
+ * Adding, removing or renaming entries of the directory invalidates iterators and the entries they returned. Collect
+ * the names first to change a directory while going through it. begin() can be called again after a change.
  */
 struct EntriesEnumerator {
 	using Entries = std::unordered_map<std::string, Link>;
@@ -101,13 +107,37 @@ struct EntriesEnumerator {
 
 	EntriesEnumerator(struct Vfs& vfs, INode::Id dirId, Entries const& entries) noexcept;
 
-	auto begin() const noexcept  { return Iterator{_entries.begin(), _entries.end()}; }
-	auto end() const noexcept    { return Iterator{_entries.end(), _entries.end()}; }
+	// Each pin is released once: a copy would release one that it does not hold.
+	EntriesEnumerator(EntriesEnumerator const&) = delete;
+	EntriesEnumerator& operator= (EntriesEnumerator const&) = delete;
+
+	/// Takes over the pin. The enumerator moved from has no entries.
+	EntriesEnumerator(EntriesEnumerator&& rhs) noexcept
+		: _vfs{Solace::exchange(rhs._vfs, nullptr)}
+		, _dirId{rhs._dirId}
+		, _entries{Solace::exchange(rhs._entries, nullptr)}
+	{}
+
+	EntriesEnumerator& operator= (EntriesEnumerator&& rhs) noexcept {
+		return swap(rhs);
+	}
+
+	EntriesEnumerator& swap(EntriesEnumerator& rhs) noexcept {
+		using std::swap;
+		swap(_vfs, rhs._vfs);
+		swap(_dirId, rhs._dirId);
+		swap(_entries, rhs._entries);
+
+		return *this;
+	}
+
+	auto begin() const noexcept  { return _entries ? Iterator{_entries->begin(), _entries->end()} : Iterator{}; }
+	auto end() const noexcept    { return _entries ? Iterator{_entries->end(), _entries->end()} : Iterator{}; }
 
 private:
-	Vfs&			_vfs;
+	Vfs*			_vfs;
 	INode::Id		_dirId;
-	Entries const&	_entries;
+	Entries const*	_entries;
 };
 
 

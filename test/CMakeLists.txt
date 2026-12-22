@@ -5,6 +5,7 @@ set(TEST_SOURCE_FILES
         test_permissions.cpp
         test_inode.cpp
         test_vfs.cpp
+        test_ramfs.cpp
     )
 
 find_package(GTest REQUIRED)

@@ -46,6 +46,14 @@ namespace kasofs {
  * sub graph can be 'served' by a different file system.
  *
  * VFS also features simple ownerhip and permission model based on Unix uid & gid along with file access permissions.
+ * Methods that take a User check that user's permissions. The others check none: they are for trusted callers, such as a
+ * server that has checked a request itself, @see updateNode, lookup, entryOf, entryByLink, nodeById, findFs.
+ *
+ * The tree: a directory has one link, from its parent, so that '..' has one meaning and there are no cycles. Files can
+ * have any number of links. A name can not be empty, "." or "..", nor have a '/' or a NUL in it.
+ *
+ * Lifetime: open files and enumerators refer to the VFS. It must outlive them, and must not be moved while there are any.
+ * Threads: a VFS and its files are not synchronized.
  *
  * ```
  * /// VFS level opeartions
@@ -81,6 +89,9 @@ struct Vfs {
 
 	using size_type = std::vector<INode>::size_type;
 
+	/// Largest number of nodes a VFS can have: a node's index has 32 bits, and one value stands for "none".
+	static constexpr Solace::uint32 MaxNodes = 0xFFFFFFFE;
+
 	/// What rename does when a link with the new name exists.
 	enum class RenameMode : Solace::byte {
 		KeepExisting,  //!< Fail, and leave both links in place
@@ -106,9 +117,17 @@ public:
 	Vfs(Vfs const&) = delete;
 	Vfs& operator= (Vfs const&) = delete;
 
+	/**
+	 * Make a VFS with an empty root directory.
+	 * @param rootOwner Owner of the root directory.
+	 * @param rootPerms Permissions of the root directory.
+	 * @param maxNodes Limit of the number of nodes, the root and unlinked files that are still open included. Making a
+	 * node over the limit fails with NOSPC. It does not limit the number of links to a file.
+	 */
 	Vfs(
 		User rootOwner,
-		FilePermissions rootPerms = kDefaultDirectoryPermissions);
+		FilePermissions rootPerms = kDefaultDirectoryPermissions,
+		size_type maxNodes = MaxNodes);
 
 	Vfs(Vfs&&) = default;
 	Vfs& operator= (Vfs&&) noexcept = default;
@@ -173,12 +192,13 @@ public:
 	findFs(VfsId id) const noexcept;
 
 	/**
-	 * Un-Register previously registered vFS
-	 * @param VfsId Id of the previously registered vfs
-	 * @return Void or an error.
+	 * Un-Register previously registered vFS. The driver is destroyed.
+	 * @param fsId Id of the previously registered vfs
+	 * @return Void or an error: BUSY while the driver has nodes, including those of unlinked files that are still open,
+	 * PERM for the built-in directory driver, and BADF if there is no such driver.
 	 */
 	Result<void>
-	unregisterFileSystem(VfsId VfsId);
+	unregisterFileSystem(VfsId fsId);
 
 	/**
 	 * Mount registered vfs to a given mount point.
@@ -214,7 +234,8 @@ public:
 	 * @note User must have write permission to the A node in order to link it to B.
 	 * @note The link created does not change ownership or access permissions of linked-to node.
 	 *
-	 * @note It is NOT an error to create multiple links to the same node B with different names.
+	 * @note It is NOT an error to create multiple links to the same file B with different names. A directory can have
+	 * only one link: another one fails with PERM.
 	 */
 	Result<void>
 	link(User user, Solace::StringView name, INode::Id from, INode::Id to);
@@ -279,7 +300,7 @@ public:
 	entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept;
 
 	/**
-	 * Parent of a directory: the directory it was first linked into. The root is its own parent.
+	 * Parent of a directory: the directory it is linked into. The root is its own parent.
 	 * @return The parent's id, or none if the node is not a linked directory.
 	 */
 	Solace::Optional<INode::Id>
@@ -378,7 +399,7 @@ public:
 
 protected:
 
-	/// Driver that serves the node. Directories are served by this VFS's own directory driver.
+	/// Driver that serves the node.
 	Solace::Optional<Filesystem*>
 	findFsOf(INode const& vnode) const noexcept;
 
@@ -422,17 +443,22 @@ protected:
 
 private:
 
+	/// Index that no slot has.
+	static constexpr Solace::uint32 NoSlot = MaxNodes + 1;
+
 	/**
-	 * A slot of the node index. Slots are never removed, so that node ids, which are slot indices, stay valid:
-	 * a destroyed node's slot is marked dead and its id no longer resolves.
+	 * A slot of the node index. Slots are never removed or moved to another index, as node ids refer to them by index.
+	 * The slot of a destroyed node is marked dead and used for a node made later. That one has another generation, so
+	 * the id of the destroyed node does not resolve to it.
 	 */
 	struct INodeEntry {
 		Solace::uint32		gen;  //!< VFS generation of node.
 		INode				inode;
 		Solace::uint32		pins{0};  //!< Users, such as open files, that keep the node alive.
 		bool				isLive{true};  //!< False once the node was destroyed.
-		bool				hasParent{false};  //!< A directory that is linked into another one.
-		INode::Id			parent{0, 0};  //!< The directory a directory was first linked into.
+		bool				hasParent{false};  //!< A directory that is linked into another one, or the root.
+		INode::Id			parent{0, 0};  //!< The directory a directory is linked into.
+		Solace::uint32		nextFree{NoSlot};  //!< Index of the next dead slot, if this one is dead.
 
 		constexpr INodeEntry(Solace::uint32 generation, INode node) noexcept
 			: gen{generation}
@@ -448,16 +474,19 @@ private:
 
 	/// Index nodes are vertices of a graph: e.g all addressable nodes
 	std::vector<INodeEntry>		_index;
-	DirFs						_directories;
+	/// The driver of directories. On the heap, so that its address stays the same when the VFS is moved.
+	std::unique_ptr<DirFs>		_directories;
 
-	Solace::uint32				_genCount{0};  //!< VFS generation of node.
+	size_type					_maxNodes;
+	Solace::uint32				_firstFreeSlot{NoSlot};  //!< Head of the list of dead slots.
+	Solace::uint32				_genCount{0};  //!< Generation of the next node: no two nodes have the same.
 	size_type					_nodeCount{0};  //!< Number of linked nodes.
 
 	/// Mounted filesystems
 //    std::vector<Mount> mounts;
 
-	/// Registered virtual filesystems
-	VfsId _nextId{0};
+	/// Registered virtual filesystems, apart from the built-in directories
+	VfsId _nextId{DirFs::kTypeId + 1};
 	std::unordered_map<VfsId, std::unique_ptr<Filesystem>> _vfs;
 };
 

@@ -10,6 +10,9 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>
+#include <limits>
+
 
 using namespace kasofs;
 using namespace Solace;
@@ -36,28 +39,43 @@ Filesystem::sync(OpenFID, INode&) {
 
 
 EntriesEnumerator::~EntriesEnumerator() {
-	_vfs.unpinNode(_dirId);
+	if (_vfs) {  // Not moved from
+		_vfs->unpinNode(_dirId);
+	}
 }
 
 
 EntriesEnumerator::EntriesEnumerator(Vfs& vfs, INode::Id dirId, Entries const& entries) noexcept
-	: _vfs{vfs}
+	: _vfs{&vfs}
 	, _dirId{dirId}
-	, _entries{entries}
+	, _entries{&entries}
 {
-	_vfs.pinNode(_dirId);  // The directory must outlive the enumeration of its entries
+	_vfs->pinNode(_dirId);  // The directory must outlive the enumeration of its entries
 }
 
 
 
 
-Vfs::Vfs(User owner, FilePermissions rootPerms)
-	: _index{}
-	, _vfs{}
-{
-	_vfs.emplace(DirFs::kTypeId, std::make_unique<DirFs>());
-	_nextId = 1;
+namespace {
 
+/// Check a name for a new link: it must be possible to walk to it, and to it only.
+kasofs::Result<void>
+checkLinkName(StringView name, StringLiteral tag) noexcept {
+	if (name.empty() || Vfs::kThisDir.equals(name) || Vfs::kParentDir.equals(name) ||
+		name.contains('/') || name.contains('\0')) {
+		return makeError(GenericError::INVAL, tag);
+	}
+
+	return Ok();
+}
+
+}  // namespace
+
+
+Vfs::Vfs(User owner, FilePermissions rootPerms, size_type maxNodes)
+	: _directories{std::make_unique<DirFs>()}
+	, _maxNodes{std::min<size_type>(maxNodes, MaxNodes)}
+{
 	createUnlinkedNode(DirFs::kTypeId, DirFs::kNodeType, owner, rootPerms, kPublicSharedPermissions)
 			.then([this](INode::Id rootId) {
 				addNodeLink(rootId);
@@ -71,13 +89,25 @@ Vfs::Vfs(User owner, FilePermissions rootPerms)
 
 kasofs::Result<void>
 Vfs::unregisterFileSystem(VfsId fsId) {
-	// FIXME: Check if fs is busy / in use
-	auto nRemoved = _vfs.erase(fsId);
-	if (!nRemoved) {
-		return makeError(GenericError::BADF, "unregisterFileSystem");
-    }
+	if (fsId == DirFs::kTypeId) {
+		return makeError(GenericError::PERM, "unregisterFileSystem: built-in");
+	}
 
-    return Ok();
+	auto const driver = _vfs.find(fsId);
+	if (driver == _vfs.end()) {
+		return makeError(GenericError::BADF, "unregisterFileSystem");
+	}
+
+	// An open file keeps its node alive, so this finds the files in use too
+	auto const isInUse = std::any_of(_index.begin(), _index.end(), [fsId](INodeEntry const& entry) {
+		return entry.isLive && entry.inode.fsTypeId == fsId;
+	});
+	if (isInUse) {
+		return makeError(GenericError::BUSY, "unregisterFileSystem");
+	}
+
+	_vfs.erase(driver);
+	return Ok();
 }
 
 /*
@@ -143,26 +173,37 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 		return makeError(GenericError::PERM, "link");
     }
 
-	auto maybeTargetNode = liveNode(to);  // A new node is not linked yet
-	if (!maybeTargetNode) {
+	if (auto nameCheck = checkLinkName(linkName, "link:name"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+
+	auto const target = liveEntry(to);  // A new node is not linked yet
+	if (!target) {
 		return makeError(GenericError::NOENT, "link:to");
     }
 
-    // Add new entry:
-	Entry entry{linkName, to};
-	auto result = _directories.addEntry(dirNode, entry);
-	if (result) {  // TODO(abbyssoul): this is a race condition as node could have been changed
-		addNodeLink(to);  // (*maybeTargetNode).nLinks += 1;
-
-		// A directory's parent, for '..', is the directory it is first linked into.
-		auto const slot = liveEntry(to);
-		if (slot && isDirectory(slot->inode) && !slot->hasParent) {
-			slot->hasParent = true;
-			slot->parent = from;
-		}
+	// A directory is linked into one directory only, which '..' leads to. One without a parent is empty: it is new, or
+	// was unlinked, which needs it to be empty. So no link can close a cycle.
+	auto const targetIsDir = isDirectory(target->inode);
+	if (targetIsDir && target->hasParent) {
+		return makeError(GenericError::PERM, "link: directory");
+	}
+	if (target->inode.nLinks == std::numeric_limits<decltype(target->inode.nLinks)>::max()) {
+		return makeError(GenericError::MLINK, "link");
 	}
 
-	return result;
+	auto result = _directories->addEntry(dirNode, Entry{linkName, to});
+	if (!result) {
+		return result;
+	}
+
+	addNodeLink(to);
+	if (targetIsDir) {
+		target->hasParent = true;
+		target->parent = from;
+	}
+
+	return Ok();
 }
 
 
@@ -182,7 +223,11 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 		return makeError(GenericError::PERM, "rename");
 	}
 
-	auto const maybeEntry = _directories.lookup(dirNode, from);
+	if (auto nameCheck = checkLinkName(to, "rename:to"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+
+	auto const maybeEntry = _directories->lookup(dirNode, from);
 	if (!maybeEntry) {
 		return makeError(GenericError::NOENT, "rename");
 	}
@@ -191,7 +236,7 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 		return Ok();
 	}
 
-	auto const maybeTarget = _directories.lookup(dirNode, to);
+	auto const maybeTarget = _directories->lookup(dirNode, to);
 	if (maybeTarget) {
 		if (mode == RenameMode::KeepExisting) {
 			return makeError(GenericError::EXIST, "rename");
@@ -217,13 +262,13 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 		if (!targetIsDir && sourceIsDir) {
 			return makeError(GenericError::NOTDIR, "rename");
 		}
-		if (targetIsDir && _directories.countEntries(*maybeTargetNode) > 0) {
+		if (targetIsDir && _directories->countEntries(*maybeTargetNode) > 0) {
 			return makeError(SystemErrors::NOTEMPTY, "rename");
 		}
 	}
 
 	// The renamed node keeps its link count: one link was renamed, none was added or removed.
-	auto maybeReplaced = _directories.renameEntry(dirNode, from, to);
+	auto maybeReplaced = _directories->renameEntry(dirNode, from, to);
 	if (!maybeReplaced) {
 		return maybeReplaced.moveError();
 	}
@@ -252,7 +297,7 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 		return makeError(GenericError::PERM, "unlink");
     }
 
-	auto maybeEntry = _directories.lookup(dirNode, name);
+	auto maybeEntry = _directories->lookup(dirNode, name);
 	if (!maybeEntry)  // No entry - no-op.
 		return Ok();
 
@@ -260,12 +305,12 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 	auto maybeTargetNode = nodeById(entry.nodeId);
 	if (maybeTargetNode) {
 		auto& targetNode = *maybeTargetNode;
-		if (isDirectory(targetNode) && _directories.countEntries(targetNode) > 0) {
+		if (isDirectory(targetNode) && _directories->countEntries(targetNode) > 0) {
 			return makeError(SystemErrors::NOTEMPTY, "unlink");
 		}
 	}
 
-	auto maybeUnlinked = _directories.removeEntry(dirNode, name);
+	auto maybeUnlinked = _directories->removeEntry(dirNode, name);
 	if (!maybeUnlinked) {
 		return maybeUnlinked.moveError();
 	}
@@ -302,7 +347,7 @@ Vfs::lookup(INode::Id dirNodeId, StringView name) const noexcept {
         return none;
     }
 
-	return _directories.lookup(dirNode, name);
+	return _directories->lookup(dirNode, name);
 }
 
 
@@ -324,7 +369,7 @@ Vfs::entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept {
 		return none;
 	}
 
-	return _directories.findEntry(*maybeNode, nodeId);
+	return _directories->findEntry(*maybeNode, nodeId);
 }
 
 
@@ -335,7 +380,7 @@ Vfs::entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept {
 		return none;
 	}
 
-	return _directories.findLink(*maybeNode, linkId);
+	return _directories->findLink(*maybeNode, linkId);
 }
 
 
@@ -385,10 +430,6 @@ Vfs::liveEntry(INode::Id id) const noexcept {
 
 Optional<Filesystem*>
 Vfs::findFsOf(INode const& vnode) const noexcept {
-	if (vnode.fsTypeId == DirFs::kTypeId) {
-		return Optional<Filesystem*>{const_cast<DirFs*>(&_directories)};
-	}
-
 	return findFs(vnode.fsTypeId);
 }
 
@@ -459,12 +500,16 @@ Vfs::enumerateDirectory(User user, INode::Id dirNodeId) {
     }
 
 	// Enumerate content of a directory node
-	return _directories.enumerateEntries(*this, dirNodeId, dirNode);
+	return _directories->enumerateEntries(*this, dirNodeId, dirNode);
 }
 
 
 Optional<Filesystem*>
 Vfs::findFs(VfsId id) const noexcept {
+	if (id == DirFs::kTypeId) {
+		return Optional<Filesystem*>{_directories.get()};
+	}
+
 	auto it = _vfs.find(id);
 	if (it == _vfs.end())
 		return none;
@@ -495,15 +540,29 @@ Vfs::mknode(INode::Id where, StringView name, VfsId type, VfsNodeType nodeType, 
 		return makeError(GenericError::PERM, "mkNode");
 	}
 
+	// Check all that can be checked before a node is made
+	if (auto nameCheck = checkLinkName(name, "mkNode:name"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+	if (_directories->lookup(dir, name)) {
+		return makeError(GenericError::EXIST, "mkNode");
+	}
+
 	auto maybeNewNodeID = createUnlinkedNode(type, nodeType, owner, perms, dir.permissions);
 	if (!maybeNewNodeID) {
 		return maybeNewNodeID.moveError();
 	}
 
-	// Link
+	// A node that does not get its link, even if that is for lack of memory, is not used by anything
+	struct Guard {
+		~Guard() { vfs.destroyIfUnused(id); }
+
+		Vfs&		vfs;
+		INode::Id	id;
+	} const guard{*this, *maybeNewNodeID};
+
 	auto linkResult = link(owner, name, where, *maybeNewNodeID);
-	if (!linkResult) {  // Such as a name that exists: the new node is not used by anything
-		destroyIfUnused(*maybeNewNodeID);
+	if (!linkResult) {
 		return linkResult.moveError();
 	}
 
@@ -513,12 +572,22 @@ Vfs::mknode(INode::Id where, StringView name, VfsId type, VfsNodeType nodeType, 
 
 kasofs::Result<INode::Id>
 Vfs::createUnlinkedNode(VfsId type, VfsNodeType nodeType, User owner, FilePermissions perms, FilePermissions baseP) {
-	auto maybeVfs = type == DirFs::kTypeId
-			? Optional<Filesystem*>{&_directories}
-			: findFs(type);
-
+	auto maybeVfs = findFs(type);
 	if (!maybeVfs) {  // Unsupported VFS specified
 		return makeError(SystemErrors::PROTONOSUPPORT, "mknode");
+	}
+
+	// Take a slot before the node is made: after that nothing can fail
+	if (_genCount == std::numeric_limits<decltype(_genCount)>::max()) {
+		return makeError(GenericError::NOSPC, "mknode: out of ids");
+	}
+	if (_firstFreeSlot == NoSlot) {
+		if (_index.size() >= _maxNodes) {
+			return makeError(GenericError::NOSPC, "mknode: too many nodes");
+		}
+		if (_index.size() == _index.capacity()) {
+			_index.reserve(std::max<size_type>(16, 2 * _index.size()));
+		}
 	}
 
 	auto& vfs = *maybeVfs;
@@ -527,17 +596,26 @@ Vfs::createUnlinkedNode(VfsId type, VfsNodeType nodeType, User owner, FilePermis
 	auto const effectivePermissions = FilePermissions{perms.value & (~permBase | (dirPerms & permBase))};
 
 	auto maybeNewNode = vfs->createNode(nodeType, owner, effectivePermissions);
-	if (!maybeNewNode) {  // FIXME: will leak in case emplace_back throws
+	if (!maybeNewNode) {
 		return maybeNewNode.moveError();
 	}
 
 	auto& newNode = *maybeNewNode;
 	newNode.fsTypeId = type;
 
-	auto const newNodeIndex = INode::Id(_index.size(), _genCount++);
-	_index.emplace_back(newNodeIndex.gen, maybeNewNode.moveResult());
+	// The slot of a destroyed node is used again, but its id is not, as every node gets a generation of its own.
+	auto const gen = _genCount++;
+	if (_firstFreeSlot == NoSlot) {
+		_index.emplace_back(gen, maybeNewNode.moveResult());
+		return Ok(INode::Id{static_cast<uint32>(_index.size() - 1), gen});
+	}
 
-	return Ok(newNodeIndex);
+	auto const index = _firstFreeSlot;
+	auto& slot = _index[index];
+	_firstFreeSlot = slot.nextFree;
+	slot = INodeEntry{gen, maybeNewNode.moveResult()};
+
+	return Ok(INode::Id{index, gen});
 }
 
 
@@ -598,9 +676,12 @@ Vfs::destroyIfUnused(INode::Id id) noexcept {
 		return;
 	}
 
-	// The slot stays in the index so that other node ids, which are slot indices, keep resolving.
-	entry->isLive = false;
 	if (auto maybeFs = findFsOf(entry->inode)) {
 		(*maybeFs)->destroyNode(entry->inode);  // Nothing is left to report a driver error to
 	}
+
+	// The slot stays in the index, as other node ids refer to their slots by position. The next node made can use it.
+	entry->isLive = false;
+	entry->nextFree = _firstFreeSlot;
+	_firstFreeSlot = id.index;
 }

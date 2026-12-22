@@ -16,22 +16,32 @@ and tested on its own.
 
 - **A tree of nodes.** A `Vfs` holds inodes and the directory entries that link them. Paths are walked from a
   root, checking each directory's permissions for the requesting `User`.
+- **Limits.** `RamFS` is made with a size limit for a file and for all of them, and a `Vfs` with a maximum number of
+  nodes. An operation that would exceed a limit fails with `EFBIG` or `ENOSPC` and changes nothing. The number of links
+  and the length of names are not limited.
 - **Pluggable drivers.** A node's content is served by the filesystem driver it was created with. Drivers are
   registered with `Vfs::registerFilesystem<Driver>(...)`; directories are a built-in driver and
   [`RamFS`](include/kasofs/extras/ramfsDriver.hpp) keeps file content in memory.
 - **Node lifetime.** A node lives while it is linked into the tree or in use, such as by an open `File`: a file
   that is unlinked while open stays readable until it is closed, as on Unix. Then its driver destroys it.
-  Node ids are never reused, so an id that outlived its node does not resolve to another one.
+  Node ids are never reused, so an id that outlived its node does not resolve to another one. The memory of a
+  destroyed node is, so creating and removing files does not make the VFS grow.
+- **Driver lifetime.** `Vfs::unregisterFileSystem` fails with `EBUSY` while the driver has nodes, including those of
+  unlinked files that are still open.
+- **File positions.** A `File` has separate read and write positions, and relative seeks start from the matching one.
+  Reading at or past the end returns nothing. Writing past the end of a `RamFS` file fills the gap with zeros.
 - **Files see the current node.** A `File` reads its node's state on each operation, so changes made through the
   VFS or other files are seen, and closing a file does not undo them. `File::truncate` resizes a file's data when
   its driver supports it, as `RamFS` does. `File::sync` asks the driver to make the content durable, and fails with
   `EOPNOTSUPP` unless the driver implements it.
 - **Links.** Each directory entry has a `LinkId` that renaming keeps, so `Vfs::entryByLink` tells several links to one
   node apart. `Vfs::rename` keeps an existing target, and replaces it in one step with `RenameMode::Replace`.
-- **Paths.** `Vfs::walk` follows `.` and `..`. A directory's parent is the directory it was first linked into;
-  the root is its own parent.
-- **Unix permissions.** Each node has an owner, a group and `rwx` permissions, checked when the tree is walked,
-  a node is opened and a name is unlinked or renamed.
+- **Paths.** `Vfs::walk` follows `.` and `..`. A directory has one link only, from its parent; the root is its own
+  parent. Files can have several links. Names can not be empty, `.` or `..`, nor contain `/` or NUL.
+- **Unix permissions.** Each node has an owner, a group and `rwx` permissions. See
+  [the permission model](docs/desing.md#permissions) for what is checked, and by which operations.
+- **Handles.** Open files and directory enumerators refer to the `Vfs`: it must outlive them, and must not be moved
+  while there are any. Changing a directory invalidates iterators over it. Nothing is synchronized between threads.
 - **Errors are values.** Every operation returns `Result<T, Error>` with a POSIX error code.
 
 Note: unlike libsolace, the `Vfs` uses standard containers for its node table and driver registry, so they
@@ -44,7 +54,7 @@ allocate as the tree grows.
 #include <kasofs/extras/ramfsDriver.hpp>
 
 auto vfs = kasofs::Vfs{owner};
-auto const ramFs = vfs.registerFilesystem<kasofs::RamFS>(4096);  // Driver for in-memory files
+auto const ramFs = vfs.registerFilesystem<kasofs::RamFS>(1024 * 1024);  // In-memory files, up to 1 MiB
 auto const dir = vfs.createDirectory(vfs.rootId(), "ram", owner);
 auto const file = vfs.mknode(*dir, "notes", *ramFs, kasofs::RamFS::kNodeType, owner);
 ```

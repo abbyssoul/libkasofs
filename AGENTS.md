@@ -21,7 +21,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
 - `make test` runs `conan install` only when `build/<type>/CMakeCache.txt` is missing. After changing a sibling
   dependency, export it again (`conan export .` in its checkout) and delete that file, or the build keeps the old
   package: this hid a libkasofs fix from libapsio's tests more than once.
-- Node ids are index slots that are never erased or shifted. libapsio builds `qid.path` from them, and fids keep
-  only ids. Erasing slots once broke every later node id: see the README's node lifetime section.
+- Node ids are an index slot and a generation. Slots are never erased or shifted: that once broke every later node id.
+  The slot of a destroyed node is used again with a new generation, so ids are never reused. Compare whole ids, not the
+  index alone. libapsio builds `qid.path` from them, and fids keep only ids: see docs/desing.md.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

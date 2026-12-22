@@ -26,13 +26,34 @@ namespace kasofs {
 
 /**
  * An example Virtual FS driver that exposes RAM as a filesystem.
+ *
+ * The size of the data it keeps is limited. Growing a file over a limit fails, and leaves the file as it was: with FBIG
+ * if the file would be too large, and NOSPC if all files together would be. The limits count bytes of files. The memory
+ * allocated for them can be up to twice that, as a file that grows is given room to grow further.
+ *
+ * A file can be written past its end: the gap reads as zeros, and counts as data.
  */
 struct RamFS final : public kasofs::Filesystem {
 
 	static VfsNodeType const kNodeType;
 
-	RamFS(Solace::MemoryView::size_type SOLACE_UNUSED(bufferSize)) noexcept
+	/// How much data to keep, in bytes.
+	struct Limits {
+		size_type	maxFileSize;  //!< Size of a file.
+		size_type	maxTotalSize;  //!< Size of all files together.
+	};
+
+	explicit RamFS(Limits limits) noexcept
+		: _limits{limits}
 	{}
+
+	/// @param capacity Size of all files together. One file can use all of it.
+	explicit RamFS(size_type capacity) noexcept
+		: RamFS{Limits{capacity, capacity}}
+	{}
+
+	/// Size of all files together, in bytes.
+	size_type totalSize() const noexcept { return _totalSize; }
 
 	// Filesystem interface
 	FilePermissions defaultFilePermissions(NodeType) const noexcept override { return { 0644 }; }
@@ -77,6 +98,12 @@ protected:
 	DataId nextId() noexcept { return _idBase++; }
 
 private:
+	/// Change the size of a file's data within the limits. On error nothing is changed.
+	kasofs::Result<void>
+	resize(ByteBuffer& buffer, size_type newSize, Solace::StringLiteral tag);
+
+	Limits									_limits;
+	size_type								_totalSize{0};
 	DataId									_idBase{0};
 	std::unordered_map<DataId, ByteBuffer>	_dataStore;
 };
