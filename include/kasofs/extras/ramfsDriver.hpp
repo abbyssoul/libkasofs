@@ -62,6 +62,10 @@ struct RamFS final : public kasofs::Filesystem {
 	kasofs::Result<void>
 	truncate(OpenFID streamId, kasofs::INode& node, size_type size) override;
 
+	/// Data is kept in memory only: there is nothing to make durable.
+	kasofs::Result<void>
+	sync(OpenFID, kasofs::INode&) override { return Solace::Ok(); }
+
 	static bool isRamNode(INode const& node) noexcept {
 		return (kNodeType == node.nodeTypeId);
 	}

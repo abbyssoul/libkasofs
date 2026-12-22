@@ -126,6 +126,14 @@ File::truncate(size_type size) {
 }
 
 
+kasofs::Result<void>
+File::sync() {
+	return update<void>("File::sync", [this](Filesystem& fs, INode& node) {
+		return fs.sync(_fid, node);
+	});
+}
+
+
 kasofs::Result<File::size_type>
 File::seekRead(size_type offset, Filesystem::SeekDirection direction) {
 	return update<size_type>("File::seekRead", [this, offset, direction](Filesystem& fs, INode& node) {

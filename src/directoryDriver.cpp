@@ -126,10 +126,12 @@ DirFs::addEntry(INode& dirNode, Entry entry) {
 	if (it == _adjacencyList.end())
 		return makeError(GenericError::NOENT, "DirFs::addEntry");
 
-	auto maybeEmplaced = it->second.try_emplace(std::string{entry.name.data(), entry.name.size()}, entry.nodeId);
+	auto maybeEmplaced = it->second.try_emplace(std::string{entry.name.data(), entry.name.size()},
+												Link{entry.nodeId, _nextLinkId});
 	if (maybeEmplaced.second == false) {
 		return makeError(GenericError::EXIST, "DirFS::addEntry");
 	}
+	_nextLinkId += 1;
 
 	return Ok();
 }
@@ -150,7 +152,7 @@ DirFs::removeEntry(INode& dirNode, StringView name) {
 	auto tmp = std::string{name.data(), name.size()};
 	auto entry = entries.find(tmp);
 	if (entry != entries.end()) {
-		removedId = entry->second;
+		removedId = entry->second.nodeId;
 		entries.erase(entry);
 	}
 
@@ -158,8 +160,46 @@ DirFs::removeEntry(INode& dirNode, StringView name) {
 }
 
 
+kasofs::Result<Optional<INode::Id>>
+DirFs::renameEntry(INode& dirNode, StringView from, StringView to) {
+	if (!isDirectoryNode(dirNode)) {
+		return makeError(GenericError::NOTDIR, "DirFs::renameEntry");
+	}
+
+	auto it = _adjacencyList.find(dirNode.vfsData);
+	if (it == _adjacencyList.end())
+		return makeError(GenericError::NOENT, "DirFs::renameEntry");
+
+	auto& entries = it->second;
+	auto newName = std::string{to.data(), to.size()};  // Allocates: nothing has changed yet
+	auto const source = entries.find(std::string{from.data(), from.size()});
+	if (source == entries.end())
+		return makeError(GenericError::NOENT, "DirFs::renameEntry");
+
+	Optional<INode::Id> replacedId;
+	auto const target = entries.find(newName);
+	if (target == source) {
+		return replacedId;
+	}
+
+	// From here on nothing allocates, so nothing can fail part way.
+	if (target != entries.end()) {
+		replacedId = target->second.nodeId;
+		target->second = source->second;
+		entries.erase(source);
+	} else {
+		auto entry = entries.extract(source);
+		entry.key().swap(newName);
+		entries.insert(mv(entry));
+	}
+
+	return replacedId;
+}
+
+
+template <typename Predicate>
 Optional<Entry>
-DirFs::findEntry(INode const& dirNode, INode::Id nodeId) const noexcept {
+DirFs::findIf(INode const& dirNode, Predicate&& predicate) const noexcept {
 	if (!isDirectoryNode(dirNode)) {
 		return none;
 	}
@@ -169,32 +209,29 @@ DirFs::findEntry(INode const& dirNode, INode::Id nodeId) const noexcept {
 		return none;
 
 	auto const& entries = it->second;
-	auto entryIt = std::find_if(entries.begin(), entries.end(),
-								[nodeId](Entries::value_type const& e) { return e.second == nodeId; });
+	auto entryIt = std::find_if(entries.begin(), entries.end(), predicate);
 
 	return (entryIt == entries.end())
 			? none
-			: Optional<Entry>{in_place, as_string_view(entryIt->first), entryIt->second};
+			: Optional<Entry>{in_place, as_string_view(entryIt->first), entryIt->second.nodeId, entryIt->second.id};
+}
+
+
+Optional<Entry>
+DirFs::findEntry(INode const& dirNode, INode::Id nodeId) const noexcept {
+	return findIf(dirNode, [nodeId](Entries::value_type const& e) { return e.second.nodeId == nodeId; });
+}
+
+
+Optional<Entry>
+DirFs::findLink(INode const& dirNode, LinkId linkId) const noexcept {
+	return findIf(dirNode, [linkId](Entries::value_type const& e) { return e.second.id == linkId; });
 }
 
 
 Optional<Entry>
 DirFs::lookup(INode const& dirNode, StringView name) const noexcept {
-	if (!isDirectoryNode(dirNode)) {
-		return none;
-	}
-
-	auto it = _adjacencyList.find(dirNode.vfsData);
-	if (it == _adjacencyList.end())
-		return none;
-
-	auto const& entries = it->second;
-	auto entryIt = std::find_if(entries.begin(), entries.end(),
-								[name](Entries::value_type const& e) { return e.first == name; });
-
-	return (entryIt == entries.end())
-			? none
-			: Optional<Entry>{in_place, as_string_view(entryIt->first), entryIt->second};
+	return findIf(dirNode, [name](Entries::value_type const& e) { return e.first == name; });
 }
 
 

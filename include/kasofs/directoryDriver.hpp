@@ -30,16 +30,35 @@ inline constexpr auto kDefaultDirectoryPermissions =
 
 
 /**
+ * Identity of a link: a named entry of a directory. Several links may lead to one node, so a node's id does not tell
+ * which of them was followed. A link keeps its id when it is renamed, and ids are never reused.
+ */
+using LinkId = Solace::uint64;
+
+/// Id that no link has, such as that of '.' and '..' walked to.
+inline constexpr LinkId NoLink = 0;
+
+
+/**
  * Directory entry - helper struct to represent a directory entry: Key and Value
  */
 struct Entry {
-	constexpr Entry(Solace::StringView n, INode::Id i) noexcept
+	constexpr Entry(Solace::StringView n, INode::Id i, LinkId link = NoLink) noexcept
 		: name{n}
 		, nodeId{i}
+		, linkId{link}
 	{}
 
 	Solace::StringView  name;
 	INode::Id			nodeId;
+	LinkId				linkId;
+};
+
+
+/// What a name in a directory stands for: a node, and the identity of the link to it.
+struct Link {
+	INode::Id	nodeId;
+	LinkId		id;
 };
 
 /**
@@ -47,7 +66,7 @@ struct Entry {
  * Enables easy for-each loop
  */
 struct EntriesEnumerator {
-	using Entries = std::unordered_map<std::string, INode::Id>;
+	using Entries = std::unordered_map<std::string, Link>;
 	using Iter = Entries::const_iterator;
 
 	struct Iterator {
@@ -70,7 +89,8 @@ struct EntriesEnumerator {
 		}
 
 		Entry operator-> () const {
-			return Entry{Solace::StringView(_position->first.data(), _position->first.size()), _position->second};
+			auto const& [name, link] = *_position;
+			return Entry{Solace::StringView(name.data(), name.size()), link.nodeId, link.id};
 		}
 
 		Iter _position;
@@ -95,7 +115,7 @@ private:
 
 struct DirFs final : public Filesystem {
 
-	using Entries = std::unordered_map<std::string, INode::Id>;
+	using Entries = EntriesEnumerator::Entries;
 
 	static VfsId const kTypeId;
 	static VfsNodeType const kNodeType;
@@ -122,11 +142,22 @@ struct DirFs final : public Filesystem {
 
 	auto close(OpenFID, INode&) -> Result<void> override;
 
+	/// Directories are kept in memory only: there is nothing to make durable.
+	auto sync(OpenFID, INode&) -> Result<void> override { return Solace::Ok(); }
+
 	Result<void>
 	addEntry(INode& dirNode, Entry entry);
 
 	Result<Solace::Optional<INode::Id>>
 	removeEntry(INode& dirNode, Solace::StringView name);
+
+	/**
+	 * Rename an entry, keeping the identity of its link. An entry that has the new name is replaced. The directory
+	 * either changes as a whole or, on error, not at all.
+	 * @return The node the replaced entry was linked to, if there was one.
+	 */
+	Result<Solace::Optional<INode::Id>>
+	renameEntry(INode& dirNode, Solace::StringView from, Solace::StringView to);
 
 	Solace::Optional<Entry>
 	lookup(INode const& dirNode, Solace::StringView name) const noexcept;
@@ -134,6 +165,10 @@ struct DirFs final : public Filesystem {
 	/// Find a link to the given node in the directory. With several links to the node, any one of them.
 	Solace::Optional<Entry>
 	findEntry(INode const& dirNode, INode::Id nodeId) const noexcept;
+
+	/// Find the entry of the given link in the directory.
+	Solace::Optional<Entry>
+	findLink(INode const& dirNode, LinkId linkId) const noexcept;
 
 	size_type
 	countEntries(INode const& dirNode) const noexcept;
@@ -150,7 +185,13 @@ private:
 	using DataId = INode::VfsData;
 	DataId nextId() noexcept { return _idBase++; }
 
+	/// Find an entry that the predicate accepts.
+	template <typename Predicate>
+	Solace::Optional<Entry>
+	findIf(INode const& dirNode, Predicate&& predicate) const noexcept;
+
 	DataId _idBase{0};
+	LinkId _nextLinkId{NoLink + 1};
 
 	/// Directory entries - Named Graph edges
 	std::unordered_map<DataId, Entries> _adjacencyList;

@@ -64,6 +64,13 @@ struct Filesystem {
 	 * Drivers that can not resize data keep this default, which fails.
 	 */
 	virtual auto truncate(OpenFID fid, INode& node, size_type size) -> Result<void>;
+
+	/**
+	 * Make the data written to a node durable, as fsync(2) does: succeed only once it is.
+	 * A driver that does not make this promise keeps the default, which fails with OPNOTSUPP. A driver whose data
+	 * has no durable copy, such as RamFS, has nothing to do and succeeds.
+	 */
+	virtual auto sync(OpenFID fid, INode& node) -> Result<void>;
 };
 
 

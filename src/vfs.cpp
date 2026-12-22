@@ -29,6 +29,12 @@ Filesystem::truncate(OpenFID, INode& node, size_type) {
 }
 
 
+kasofs::Result<void>
+Filesystem::sync(OpenFID, INode&) {
+	return makeError(SystemErrors::OPNOTSUPP, "sync");
+}
+
+
 EntriesEnumerator::~EntriesEnumerator() {
 	_vfs.unpinNode(_dirId);
 }
@@ -161,7 +167,7 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 
 
 kasofs::Result<void>
-Vfs::rename(User user, INode::Id dir, StringView from, StringView to) {
+Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode mode) {
 	auto maybeDirNode = nodeById(dir);
 	if (!maybeDirNode) {
 		return makeError(GenericError::BADF, "rename");
@@ -185,17 +191,45 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to) {
 		return Ok();
 	}
 
-	// Add the new name first: it fails if the name exists, and leaves the old one in place.
-	auto const nodeId = (*maybeEntry).nodeId;
-	auto added = _directories.addEntry(dirNode, Entry{to, nodeId});
-	if (!added) {
-		return added.moveError();
+	auto const maybeTarget = _directories.lookup(dirNode, to);
+	if (maybeTarget) {
+		if (mode == RenameMode::KeepExisting) {
+			return makeError(GenericError::EXIST, "rename");
+		}
+
+		auto const sourceId = (*maybeEntry).nodeId;
+		auto const targetId = (*maybeTarget).nodeId;
+		if (sourceId == targetId) {  // Two links to one node: rename(2) leaves both
+			return Ok();
+		}
+
+		auto const maybeSourceNode = nodeById(sourceId);
+		auto const maybeTargetNode = nodeById(targetId);
+		if (!maybeSourceNode || !maybeTargetNode) {
+			return makeError(GenericError::NXIO, "rename");
+		}
+
+		auto const sourceIsDir = isDirectory(*maybeSourceNode);
+		auto const targetIsDir = isDirectory(*maybeTargetNode);
+		if (targetIsDir && !sourceIsDir) {
+			return makeError(GenericError::ISDIR, "rename");
+		}
+		if (!targetIsDir && sourceIsDir) {
+			return makeError(GenericError::NOTDIR, "rename");
+		}
+		if (targetIsDir && _directories.countEntries(*maybeTargetNode) > 0) {
+			return makeError(SystemErrors::NOTEMPTY, "rename");
+		}
 	}
 
-	// The node keeps its link count: one link was renamed, none was added or removed.
-	auto removed = _directories.removeEntry(dirNode, from);
-	if (!removed) {
-		return removed.moveError();
+	// The renamed node keeps its link count: one link was renamed, none was added or removed.
+	auto maybeReplaced = _directories.renameEntry(dirNode, from, to);
+	if (!maybeReplaced) {
+		return maybeReplaced.moveError();
+	}
+
+	if (auto const& replacedId = *maybeReplaced) {
+		removedLink(dir, *replacedId);
 	}
 
 	return Ok();
@@ -240,13 +274,19 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 	if (!maybeNodeId)
 		return Ok();
 
-	auto const slot = liveEntry(*maybeNodeId);
-	if (slot && slot->hasParent && slot->parent == fromDir) {  // Unlinked from its parent
+	removedLink(fromDir, *maybeNodeId);
+	return Ok();
+}
+
+
+void
+Vfs::removedLink(INode::Id dir, INode::Id nodeId) noexcept {
+	auto const slot = liveEntry(nodeId);
+	if (slot && slot->hasParent && slot->parent == dir) {  // Unlinked from its parent
 		slot->hasParent = false;
 	}
 
-	releaseNode(*maybeNodeId);
-	return Ok();
+	releaseNode(nodeId);
 }
 
 
@@ -285,6 +325,17 @@ Vfs::entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept {
 	}
 
 	return _directories.findEntry(*maybeNode, nodeId);
+}
+
+
+Optional<Entry>
+Vfs::entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept {
+	auto const maybeNode = nodeById(dirNodeId);
+	if (!maybeNode) {
+		return none;
+	}
+
+	return _directories.findLink(*maybeNode, linkId);
 }
 
 

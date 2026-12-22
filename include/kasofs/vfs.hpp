@@ -81,6 +81,12 @@ struct Vfs {
 
 	using size_type = std::vector<INode>::size_type;
 
+	/// What rename does when a link with the new name exists.
+	enum class RenameMode : Solace::byte {
+		KeepExisting,  //!< Fail, and leave both links in place
+		Replace,  //!< Replace the existing link, as rename(2) does
+	};
+
 	/**
 	 * Descriptor of a mounted vfs
 	 */
@@ -230,11 +236,16 @@ public:
 	 * @param user Credentials of the user performing the operation. Note: User must have write permission to the dir.
 	 * @param dir Directory NodeID that holds the link.
 	 * @param from Current name of the link.
-	 * @param to New name of the link. It must not exist in the directory.
-	 * @return Void or error: NOENT if there is no link 'from', EXIST if a link 'to' exists already.
+	 * @param to New name of the link.
+	 * @param mode What to do if the directory has a link 'to' already.
+	 * @return Void or error: NOENT if there is no link 'from', EXIST if a link 'to' exists and is to be kept.
+	 *
+	 * @note Replacing follows rename(2): two links to the same node are both left in place, a directory replaces only
+	 * an empty directory, and a file only a file. On error the directory is not changed.
 	 */
 	Result<void>
-	rename(User user, INode::Id dir, Solace::StringView from, Solace::StringView to);
+	rename(User user, INode::Id dir, Solace::StringView from, Solace::StringView to,
+		   RenameMode mode = RenameMode::KeepExisting);
 
 	/**
 	 * @brief Find directory entry in the given inode. No permissions are checked.
@@ -255,6 +266,17 @@ public:
 	 */
 	Solace::Optional<Entry>
 	entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept;
+
+	/**
+	 * @brief Find a link in the given directory by its identity. No permissions are checked.
+	 * Unlike a node's id, this tells apart several links to one node. The link is found after it was renamed.
+	 * @param dirNodeId Id of the directory to search.
+	 * @param linkId Id of the link, as reported in an Entry.
+	 * @return Either an entry record or none if the link was removed. The entry's name is owned by the directory,
+	 * @see lookup.
+	 */
+	Solace::Optional<Entry>
+	entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept;
 
 	/**
 	 * Parent of a directory: the directory it was first linked into. The root is its own parent.
@@ -367,6 +389,10 @@ protected:
 	/// Remove a link to the node. A node without links or pins is destroyed.
 	void
 	releaseNode(INode::Id id) noexcept;
+
+	/// Account for a link from the directory to the node that was removed from the directory's entries.
+	void
+	removedLink(INode::Id dir, INode::Id nodeId) noexcept;
 
 	/// Add a link to the node.
 	void

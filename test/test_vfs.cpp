@@ -894,6 +894,92 @@ TEST_F(MockFsTest, renamingOntoExistingNameFails) {
 	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "b").isSome());
 }
 
+TEST_F(MockFsTest, renamingCanReplaceFile) {
+	auto const maybeA = vfs.mknode(vfs.rootId(), "a", fsId, MockFs::dataType(), owner);
+	auto const maybeB = vfs.mknode(vfs.rootId(), "b", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeA.isOk() && maybeB.isOk());
+
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "a", "b", Vfs::RenameMode::Replace).isOk());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "a").isNone());
+	EXPECT_EQ(*maybeA, (*vfs.lookup(vfs.rootId(), "b")).nodeId);
+	EXPECT_EQ(1U, (*vfs.nodeById(*maybeA)).nLinks);
+	EXPECT_TRUE(vfs.nodeById(*maybeB).isNone());  // The replaced file is gone
+	EXPECT_EQ(2U, vfs.size());
+}
+
+TEST_F(MockFsTest, renamingOntoLinkToSameNodeKeepsBoth) {
+	auto const maybeId = vfs.mknode(vfs.rootId(), "a", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+	ASSERT_TRUE(vfs.link(owner, "b", vfs.rootId(), *maybeId).isOk());
+
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "a", "b", Vfs::RenameMode::Replace).isOk());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "a").isSome());
+	EXPECT_TRUE(vfs.lookup(vfs.rootId(), "b").isSome());
+	EXPECT_EQ(2U, (*vfs.nodeById(*maybeId)).nLinks);
+}
+
+TEST_F(MockFsTest, renamingThatCanNotReplaceChangesNothing) {
+	auto const maybeDir = vfs.createDirectory(vfs.rootId(), "dir", owner);
+	auto const maybeFull = vfs.createDirectory(vfs.rootId(), "full", owner);
+	ASSERT_TRUE(maybeDir.isOk() && maybeFull.isOk());
+	ASSERT_TRUE(vfs.mknode(vfs.rootId(), "file", fsId, MockFs::dataType(), owner).isOk());
+	ASSERT_TRUE(vfs.mknode(*maybeFull, "inner", fsId, MockFs::dataType(), owner).isOk());
+
+	auto const replace = [this](StringView from, StringView to) {
+		return vfs.rename(owner, vfs.rootId(), from, to, Vfs::RenameMode::Replace);
+	};
+	EXPECT_TRUE(replace("file", "dir").isError());
+	EXPECT_TRUE(replace("dir", "file").isError());
+	EXPECT_TRUE(replace("dir", "full").isError());
+	EXPECT_TRUE(replace("missing", "file").isError());
+	for (auto const name : {"dir", "full", "file"}) {
+		EXPECT_TRUE(vfs.lookup(vfs.rootId(), name).isSome()) << name;
+	}
+
+	// An empty directory can be replaced
+	EXPECT_TRUE(replace("full", "dir").isOk());
+	EXPECT_TRUE(vfs.nodeById(*maybeDir).isNone());
+	EXPECT_EQ(*maybeFull, (*vfs.lookup(vfs.rootId(), "dir")).nodeId);
+}
+
+TEST_F(MockFsTest, linksHaveTheirOwnIdentity) {
+	auto const maybeId = vfs.mknode(vfs.rootId(), "a", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeId.isOk());
+	ASSERT_TRUE(vfs.link(owner, "b", vfs.rootId(), *maybeId).isOk());
+
+	auto const linkA = (*vfs.lookup(vfs.rootId(), "a")).linkId;
+	auto const linkB = (*vfs.lookup(vfs.rootId(), "b")).linkId;
+	EXPECT_NE(NoLink, linkA);
+	EXPECT_NE(linkA, linkB);
+
+	// A renamed link is the same link
+	ASSERT_TRUE(vfs.rename(owner, vfs.rootId(), "a", "c").isOk());
+	EXPECT_EQ(StringView{"c"}, (*vfs.entryByLink(vfs.rootId(), linkA)).name);
+	EXPECT_EQ(StringView{"b"}, (*vfs.entryByLink(vfs.rootId(), linkB)).name);
+
+	// A link made anew is not
+	ASSERT_TRUE(vfs.unlink(owner, vfs.rootId(), "c").isOk());
+	ASSERT_TRUE(vfs.link(owner, "c", vfs.rootId(), *maybeId).isOk());
+	EXPECT_TRUE(vfs.entryByLink(vfs.rootId(), linkA).isNone());
+	EXPECT_TRUE(vfs.entryByLink(vfs.rootId(), NoLink).isNone());
+}
+
+TEST_F(MockFsTest, syncNeedsDriverSupport) {
+	auto const maybeMock = vfs.mknode(vfs.rootId(), "mock", fsId, MockFs::dataType(), owner);
+	ASSERT_TRUE(maybeMock.isOk());
+	auto maybeMockFile = vfs.open(owner, *maybeMock, Permissions::WRITE);
+	ASSERT_TRUE(maybeMockFile.isOk());
+	EXPECT_TRUE((*maybeMockFile).sync().isError());
+
+	auto const maybeRamFs = vfs.registerFilesystem<RamFS>(4096);
+	ASSERT_TRUE(maybeRamFs.isOk());
+	auto const maybeRam = vfs.mknode(vfs.rootId(), "ram", *maybeRamFs, RamFS::kNodeType, owner);
+	ASSERT_TRUE(maybeRam.isOk());
+	auto maybeRamFile = vfs.open(owner, *maybeRam, Permissions::WRITE);
+	ASSERT_TRUE(maybeRamFile.isOk());
+	EXPECT_TRUE((*maybeRamFile).sync().isOk());
+}
+
 TEST_F(MockFsTest, renamingMissingNameFails) {
 	EXPECT_TRUE(vfs.rename(owner, vfs.rootId(), "missing", "new").isError());
 }

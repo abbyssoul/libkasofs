@@ -83,6 +83,10 @@ struct File {
 	Result<void>
 	truncate(size_type size);
 
+	/// Make the data written durable. Fails if the file's driver does not support it, @see Filesystem::sync.
+	Result<void>
+	sync();
+
 	/// Current state of the file's node. Changes made through other files or the VFS are seen.
 	Result<INode> stat() const noexcept;
 

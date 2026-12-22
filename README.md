@@ -24,7 +24,10 @@ and tested on its own.
   Node ids are never reused, so an id that outlived its node does not resolve to another one.
 - **Files see the current node.** A `File` reads its node's state on each operation, so changes made through the
   VFS or other files are seen, and closing a file does not undo them. `File::truncate` resizes a file's data when
-  its driver supports it, as `RamFS` does.
+  its driver supports it, as `RamFS` does. `File::sync` asks the driver to make the content durable, and fails with
+  `EOPNOTSUPP` unless the driver implements it.
+- **Links.** Each directory entry has a `LinkId` that renaming keeps, so `Vfs::entryByLink` tells several links to one
+  node apart. `Vfs::rename` keeps an existing target, and replaces it in one step with `RenameMode::Replace`.
 - **Paths.** `Vfs::walk` follows `.` and `..`. A directory's parent is the directory it was first linked into;
   the root is its own parent.
 - **Unix permissions.** Each node has an owner, a group and `rwx` permissions, checked when the tree is walked,
