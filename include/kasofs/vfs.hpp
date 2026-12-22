@@ -17,6 +17,7 @@
 #include "vinode.hpp"
 #include "fs.hpp"
 #include "directoryDriver.hpp"
+#include "treeFilesystem.hpp"
 #include "file.hpp"
 
 
@@ -43,11 +44,12 @@ namespace kasofs {
  * do not persist as the graph is created entirely in memory.
  *
  * Much like moder file systems - VFS allows mouning of other VFSs at a given location in the graph. That is
- * sub graph can be 'served' by a different file system.
+ * sub graph can be 'served' by a different file system, @see mount. Such a tree is not kept in memory. Its driver decides
+ * who can do what, and others can change it at any time. A node of it has an id only while it is in use, @see hold.
  *
  * VFS also features simple ownerhip and permission model based on Unix uid & gid along with file access permissions.
  * Methods that take a User check that user's permissions. The others check none: they are for trusted callers, such as a
- * server that has checked a request itself, @see updateNode, lookup, entryOf, entryByLink, nodeById, findFs.
+ * server that has checked a request itself, @see updateNode, lookup, entryOf, entryByLink, nodeById, findFs, mount.
  *
  * The tree: a directory has one link, from its parent, so that '..' has one meaning and there are no cycles. Files can
  * have any number of links. A name can not be empty, "." or "..", nor have a '/' or a NUL in it.
@@ -90,7 +92,8 @@ struct Vfs {
 	using size_type = std::vector<INode>::size_type;
 
 	/// Largest number of nodes a VFS can have: a node's index has 32 bits, and one value stands for "none".
-	static constexpr Solace::uint32 MaxNodes = 0xFFFFFFFE;
+	/// The other half of the values is for nodes of mounted trees.
+	static constexpr Solace::uint32 MaxNodes = 0x7FFFFFFE;
 
 	/// What rename does when a link with the new name exists.
 	enum class RenameMode : Solace::byte {
@@ -98,19 +101,40 @@ struct Vfs {
 		Replace,  //!< Replace the existing link, as rename(2) does
 	};
 
-	/**
-	 * Descriptor of a mounted vfs
-	 */
-	struct Mount {
-		constexpr Mount(VfsId fsId, INode::Id nodeId) noexcept
-			: vfsIndex{fsId}
-			, mountingPoint{nodeId}
+	/// Keeps the id of a node valid, @see hold. The VFS must outlive it, and must not be moved while there is one.
+	struct Hold {
+		Hold() noexcept = default;
+		~Hold() { release(); }
+
+		Hold(Vfs& vfs, INode::Id id) noexcept
+			: _vfs{&vfs}
+			, _id{id}
 		{}
 
-		VfsId			vfsIndex;
-		INode::Id		mountingPoint;
+		Hold(Hold const&) = delete;
+		Hold& operator= (Hold const&) = delete;
+
+		Hold(Hold&& rhs) noexcept
+			: _vfs{Solace::exchange(rhs._vfs, nullptr)}
+			, _id{rhs._id}
+		{}
+
+		Hold& operator= (Hold&& rhs) noexcept {
+			using std::swap;
+			swap(_vfs, rhs._vfs);
+			swap(_id, rhs._id);
+			return *this;
+		}
+
+	private:
+		void release() noexcept;
+
+		Vfs*		_vfs{nullptr};
+		INode::Id	_id{0, 0};
 	};
 
+	/// Gets an entry of a directory, its attributes, and the offset of the entry after it. Returns false to stop.
+	using EntryVisitor = std::function<bool(Entry const&, INode const&, Solace::uint64)>;
 
 public:
 
@@ -129,8 +153,9 @@ public:
 		FilePermissions rootPerms = kDefaultDirectoryPermissions,
 		size_type maxNodes = MaxNodes);
 
-	Vfs(Vfs&&) = default;
-	Vfs& operator= (Vfs&&) noexcept = default;
+	~Vfs();
+	Vfs(Vfs&&) noexcept;
+	Vfs& operator= (Vfs&&) noexcept;
 
 	/////////////////////////////////////////////////////////////
 	/// Index management
@@ -160,9 +185,25 @@ public:
 				: Solace::none;
 	}
 
+	/// Replace the attributes of a node. For a node of a mounted tree, those that differ are changed in the tree.
 	Result<void>
 	updateNode(INode::Id id, INode inode);
 
+	/// Whether the user can perform an operation on the node. For nodes of a mounted tree, its driver decides.
+	bool
+	userCan(User user, INode const& node, Permissions op) const noexcept;
+
+	/**
+	 * Keep the id of a node valid, for a user that comes back to it later. A node of a mounted tree has an id only while
+	 * it is in use and for a short time after: long enough for one operation to follow another, but no longer.
+	 * Nodes in memory do not need it, and it does not keep them.
+	 */
+	Hold
+	hold(INode::Id id) noexcept;
+
+	/// Whether the node belongs to a mounted tree.
+	static bool
+	isInTree(INode::Id id) noexcept;
 
 	/////////////////////////////////////////////////////////////
 	/// VFS management
@@ -174,8 +215,11 @@ public:
 	 */
 	template<class Type, typename...Args>
 	Result<VfsId> registerFilesystem(Args&& ...args) {
-		auto fs = std::make_unique<Type>(Solace::fwd<Args>(args)...);
+		return registerFilesystem(std::make_unique<Type>(Solace::fwd<Args>(args)...));
+	}
 
+	/// Register a driver that was made before.
+	Result<VfsId> registerFilesystem(std::unique_ptr<Filesystem> fs) {
 		const auto regId = _nextId;
 		_vfs.emplace(regId, Solace::mv(fs));
 		_nextId += 1;
@@ -201,23 +245,15 @@ public:
 	unregisterFileSystem(VfsId fsId);
 
 	/**
-	 * Mount registered vfs to a given mount point.
-	 * @param user User credentials to perform the operation as.
-	 * @param mountingPoint INode where the vfs should be mounted.
-	 * @param fsId Id of the previously registered vfs.
-	 * @return Void or an error.
+	 * Make the tree of a driver appear as a directory with a new name. It stays there for good: the name can not be
+	 * removed, nor the driver unregistered. No permissions are checked.
+	 * @param where Directory in memory to add the name to.
+	 * @param name Name of the tree's root.
+	 * @param fsId Id of a registered driver that keeps a tree, @see TreeFilesystem. It can be mounted once.
+	 * @return Id of the tree's root, which is always valid.
 	 */
-// Result<void>
-// mount(User user, INode::Id mountingPoint, VfsId fsId);
-
-	/**
-	 * Unmount vfs from the given mounting point.
-	 * @param user User credentials to perform the operation as.
-	 * @param mountingPoint INode to unmount vfs from.
-	 * @return Void or an error.
-	 */
-// Result<void>
-// umount(User user, INode::Id mountingPoint);
+	Result<INode::Id>
+	mount(INode::Id where, Solace::StringView name, VfsId fsId);
 
 	/////////////////////////////////////////////////////////////
 	/// Graph node linking
@@ -269,6 +305,38 @@ public:
 		   RenameMode mode = RenameMode::KeepExisting);
 
 	/**
+	 * Move a link to another directory of the same mounted tree. The node it points to is not changed.
+	 * @return Void or error: XDEV if the directories are not in one tree, as nodes in memory can not be moved.
+	 * @see rename
+	 */
+	Result<void>
+	move(User user, INode::Id fromDir, Solace::StringView from, INode::Id toDir, Solace::StringView to,
+		 RenameMode mode = RenameMode::KeepExisting);
+
+	/**
+	 * Make a file in a directory of a mounted tree, and open it. What its permissions allow does not matter for that.
+	 * @return The open file, or an error: PERM if the directory is not in a mounted tree, @see mknode.
+	 */
+	Result<File>
+	createFile(INode::Id where, Solace::StringView name, User user, FilePermissions perms, Permissions op);
+
+	/// Make a symbolic link in a directory of a mounted tree. Its target is any text, and is not followed.
+	Result<INode::Id>
+	createSymlink(INode::Id where, Solace::StringView name, Solace::StringView target, User user);
+
+	/// Read the target of a symbolic link. @return Its length. It fails if the target does not fit.
+	Result<Filesystem::size_type>
+	readSymlink(INode::Id id, Solace::MutableMemoryView dest);
+
+	/// Capacity of the storage of a mounted tree. Fails with OPNOTSUPP for nodes in memory.
+	Result<TreeFilesystem::Space>
+	space(INode::Id id);
+
+	/// Find an entry of a directory, like lookup, but tell why there is none: NOENT or an error of the driver.
+	Result<Entry>
+	find(INode::Id dirNodeId, Solace::StringView name) const;
+
+	/**
 	 * @brief Find directory entry in the given inode. No permissions are checked.
 	 * @param dirNodeId Id of the Node to search link from.
 	 * @param name Name of the link to find.
@@ -276,7 +344,7 @@ public:
 	 * the link is removed or renamed.
 	 */
 	Solace::Optional<Entry>
-	lookup(INode::Id dirNodeId, Solace::StringView name) const noexcept;
+	lookup(INode::Id dirNodeId, Solace::StringView name) const;
 
 	/**
 	 * @brief Find the link to a node in the given directory, by the node's id. No permissions are checked.
@@ -286,7 +354,7 @@ public:
 	 * @return Either an entry record or none. The entry's name is owned by the directory, @see lookup.
 	 */
 	Solace::Optional<Entry>
-	entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept;
+	entryOf(INode::Id dirNodeId, INode::Id nodeId) const;
 
 	/**
 	 * @brief Find a link in the given directory by its identity. No permissions are checked.
@@ -297,7 +365,7 @@ public:
 	 * @see lookup.
 	 */
 	Solace::Optional<Entry>
-	entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept;
+	entryByLink(INode::Id dirNodeId, LinkId linkId) const;
 
 	/**
 	 * Parent of a directory: the directory it is linked into. The root is its own parent.
@@ -318,21 +386,17 @@ public:
 		auto resultingEntry = Entry{kThisDir, rootId};
 		for (auto pathSegment : path) {
 			INode node = *maybeNode;
-			if (!node.userCan(user, Permissions::READ)) {
+			auto const searches = isInTree(resultingEntry.nodeId) ? Permissions::EXEC : Permissions::READ;
+			if (!userCan(user, node, searches)) {
 				return makeError(Solace::GenericError::PERM, "walk");
 			}
 
-			// '.' is the directory itself and '..' its parent: the root is its own parent.
-			auto maybeEntry = kThisDir.equals(pathSegment)
-					? Solace::Optional<Entry>{Entry{kThisDir, resultingEntry.nodeId}}
-					: kParentDir.equals(pathSegment)
-					  ? parentOf(resultingEntry.nodeId).map([](INode::Id id) { return Entry{kParentDir, id}; })
-					  : lookup(resultingEntry.nodeId, pathSegment);
+			auto maybeEntry = step(resultingEntry.nodeId, pathSegment);
 			if (!maybeEntry) {
-				return makeError(Solace::GenericError::NOENT, "walk");
+				return maybeEntry.moveError();
 			}
 
-			resultingEntry = maybeEntry.move();
+			resultingEntry = maybeEntry.moveResult();
 			maybeNode = nodeById(resultingEntry.nodeId);
 			if (!maybeNode) {  // FIXME: It is fs consistency error if entry.index does not exist. Must be hadled here.
 				return makeError(Solace::GenericError::NXIO, "walk");
@@ -383,7 +447,16 @@ public:
 	createDirectory(INode::Id where, Solace::StringView name, User user,
 					FilePermissions perms = kDefaultDirectoryPermissions);
 
-	/// Return iterator for directory's entries of the give dirNode
+	/**
+	 * Go through the entries of a directory, in memory or in a mounted tree. "." and ".." are not among them.
+	 * @param offset 0 for the first entry, or an offset that the visitor was given. In a mounted tree it stays valid when
+	 * entries are added or removed. In memory it counts entries, so that others can then be skipped or repeated.
+	 * @param visitor Must not change the directory. The entry has no node id if the directory is in a mounted tree.
+	 */
+	Result<void>
+	readDirectory(User user, INode::Id dirId, Solace::uint64 offset, EntryVisitor const& visitor);
+
+	/// Return iterator for directory's entries of the give dirNode, which has to be in memory: @see readDirectory.
 	Result<EntriesEnumerator>
 	enumerateDirectory(User user, INode::Id dirId);
 
@@ -398,6 +471,18 @@ public:
 	open(User user, INode::Id fid, Permissions op);
 
 protected:
+
+	/// One step of a walk. '.' is the directory itself and '..' its parent: the root is its own parent.
+	Result<Entry>
+	step(INode::Id dir, Solace::StringView name) const;
+
+	/// Keep the state of a node after its driver used it. The driver of a mounted tree keeps it itself.
+	Result<void>
+	storeNode(INode::Id id, INode inode);
+
+	/// Driver of a mounted tree, if the user can perform an operation on a directory of it.
+	Result<TreeFilesystem*>
+	treeOf(User user, INode::Id dir, Permissions op, Solace::StringLiteral tag) const;
 
 	/// Driver that serves the node.
 	Solace::Optional<Filesystem*>
@@ -482,12 +567,12 @@ private:
 	Solace::uint32				_genCount{0};  //!< Generation of the next node: no two nodes have the same.
 	size_type					_nodeCount{0};  //!< Number of linked nodes.
 
-	/// Mounted filesystems
-//    std::vector<Mount> mounts;
-
 	/// Registered virtual filesystems, apart from the built-in directories
 	VfsId _nextId{DirFs::kTypeId + 1};
 	std::unordered_map<VfsId, std::unique_ptr<Filesystem>> _vfs;
+
+	/// Nodes of mounted trees. They are given back to the drivers above, so they have to go first.
+	std::unique_ptr<struct TreeNodes> _trees;
 };
 
 

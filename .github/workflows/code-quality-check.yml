@@ -31,4 +31,4 @@ jobs:
         run: bash ci/export-deps.sh
 
       - name: Cppcheck
-        run: make cppcheck CONAN_FLAGS='-c tools.build:skip_test=True'
+        run: make cppcheck CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True"'

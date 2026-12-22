@@ -8,6 +8,8 @@
 */
 #include "kasofs/vfs.hpp"
 
+#include "treeNodes.hpp"
+
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>
@@ -36,6 +38,21 @@ kasofs::Result<void>
 Filesystem::sync(OpenFID, INode&) {
 	return makeError(SystemErrors::OPNOTSUPP, "sync");
 }
+
+
+kasofs::Result<std::shared_ptr<SharedContent>>
+Filesystem::share(OpenFID) {
+	return kasofs::Result<std::shared_ptr<SharedContent>>{types::okTag, std::shared_ptr<SharedContent>{}};
+}
+
+
+kasofs::Result<Optional<Filesystem::size_type>>
+Filesystem::readAtOnce(OpenFID, size_type, MutableMemoryView) {
+	return kasofs::Result<Optional<size_type>>{types::okTag, Optional<size_type>{none}};
+}
+
+
+SharedContent::~SharedContent() = default;
 
 
 EntriesEnumerator::~EntriesEnumerator() {
@@ -75,6 +92,7 @@ checkLinkName(StringView name, StringLiteral tag) noexcept {
 Vfs::Vfs(User owner, FilePermissions rootPerms, size_type maxNodes)
 	: _directories{std::make_unique<DirFs>()}
 	, _maxNodes{std::min<size_type>(maxNodes, MaxNodes)}
+	, _trees{std::make_unique<TreeNodes>()}
 {
 	createUnlinkedNode(DirFs::kTypeId, DirFs::kNodeType, owner, rootPerms, kPublicSharedPermissions)
 			.then([this](INode::Id rootId) {
@@ -84,6 +102,62 @@ Vfs::Vfs(User owner, FilePermissions rootPerms, size_type maxNodes)
 					entry->parent = rootId;
 				}
 			});
+}
+
+
+Vfs::~Vfs() = default;
+Vfs::Vfs(Vfs&&) noexcept = default;
+Vfs& Vfs::operator= (Vfs&&) noexcept = default;
+
+
+void
+Vfs::Hold::release() noexcept {
+	if (_vfs) {
+		_vfs->_trees->unpin(_id);
+	}
+}
+
+
+Vfs::Hold
+Vfs::hold(INode::Id id) noexcept {
+	if (!isInTree(id)) {
+		return {};
+	}
+
+	_trees->pin(id);
+	return {*this, id};
+}
+
+
+bool
+Vfs::isInTree(INode::Id id) noexcept {
+	return TreeNodes::isTreeNode(id);
+}
+
+
+bool
+Vfs::userCan(User user, INode const& node, Permissions op) const noexcept {
+	auto const maybeFs = findFsOf(node);
+	auto const* const tree = maybeFs ? (*maybeFs)->asTree() : nullptr;
+
+	return tree ? tree->userCan(user, node, op) : node.userCan(user, op);
+}
+
+
+kasofs::Result<TreeFilesystem*>
+Vfs::treeOf(User user, INode::Id dir, Permissions op, StringLiteral tag) const {
+	auto const maybeNode = nodeById(dir);
+	if (!maybeNode) {
+		return makeError(GenericError::NOENT, tag);
+	}
+	if (!isDirectory(*maybeNode)) {
+		return makeError(GenericError::NOTDIR, tag);
+	}
+	if (!userCan(user, *maybeNode, op)) {
+		return makeError(GenericError::PERM, tag);
+	}
+
+	return Ok(_trees->fsOf(dir));
 }
 
 
@@ -102,7 +176,7 @@ Vfs::unregisterFileSystem(VfsId fsId) {
 	auto const isInUse = std::any_of(_index.begin(), _index.end(), [fsId](INodeEntry const& entry) {
 		return entry.isLive && entry.inode.fsTypeId == fsId;
 	});
-	if (isInUse) {
+	if (isInUse || _trees->uses(fsId)) {
 		return makeError(GenericError::BUSY, "unregisterFileSystem");
 	}
 
@@ -110,46 +184,41 @@ Vfs::unregisterFileSystem(VfsId fsId) {
 	return Ok();
 }
 
-/*
-kasofs::Result<void>
-Vfs::mount(User user, INode::Id mountingPoint, VfsId fs) {
-    auto maybeMountingPoint = nodeById(mountingPoint);
-    if (!maybeMountingPoint) {
-		return makeError(GenericError::BADF, "mount");
-    }
 
-	auto& dir = *maybeMountingPoint;
-    if (!dir.userCan(user, Permissions::WRITE)) {
-		return makeError(GenericError::PERM, "mount");
-    }
+kasofs::Result<INode::Id>
+Vfs::mount(INode::Id where, StringView name, VfsId fsId) {
+	auto const maybeFs = findFs(fsId);
+	auto* const tree = maybeFs ? (*maybeFs)->asTree() : nullptr;
+	if (!tree) {
+		return makeError(GenericError::NODEV, "mount");
+	}
+	if (_trees->uses(fsId)) {
+		return makeError(GenericError::BUSY, "mount");
+	}
 
-    mounts.emplace_back(fs, mountingPoint);
+	auto maybeNode = nodeById(where);
+	if (!maybeNode || !isDirectory(*maybeNode) || isInTree(where)) {
+		return makeError(GenericError::NOTDIR, "mount");
+	}
+	if (auto nameCheck = checkLinkName(name, "mount:name"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+	if (_directories->lookup(*maybeNode, name)) {
+		return makeError(GenericError::EXIST, "mount");
+	}
 
-    return Ok();
+	auto maybeRoot = _trees->addRoot(*tree, fsId, where);
+	if (!maybeRoot) {
+		return maybeRoot;
+	}
+
+	auto added = _directories->addEntry(*maybeNode, Entry{name, *maybeRoot});
+	if (!added) {
+		return added.moveError();
+	}
+
+	return maybeRoot;
 }
-
-
-kasofs::Result<void>
-Vfs::umount(User user, INode::Id mountingPoint) {
-    auto maybeMountingPoint = nodeById(mountingPoint);
-    if (!maybeMountingPoint) {
-		return makeError(GenericError::BADF, "mount");
-    }
-
-	auto& dir = *maybeMountingPoint;
-    if (!dir.userCan(user, Permissions::WRITE)) {
-		return makeError(GenericError::PERM, "mount");
-    }
-
-    auto mntEntriesId = std::remove_if(mounts.begin(), mounts.end(), [mountingPoint](auto const& n) { return (mountingPoint == n.mountingPoint); });
-    for (auto i = mntEntriesId; i != mounts.end(); ++i) {
-        vfs.erase(vfs.end());
-    }
-    mounts.erase(mntEntriesId, mounts.end());
-
-    return Ok();
-}
-*/
 
 
 
@@ -158,6 +227,29 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
     if (from == to) {
 		return makeError(GenericError::BADF, "link:from::to");
     }
+
+	if (isInTree(from) || isInTree(to)) {
+		auto maybeTree = treeOf(user, from, Permissions::WRITE, "link");
+		if (!maybeTree) {
+			return maybeTree.moveError();
+		}
+		if (auto nameCheck = checkLinkName(linkName, "link:name"); !nameCheck) {
+			return nameCheck;
+		}
+
+		auto const target = nodeById(to);
+		if (!target) {
+			return makeError(GenericError::NOENT, "link:to");
+		}
+		if (isDirectory(*target)) {
+			return makeError(GenericError::PERM, "link: directory");
+		}
+		if (*maybeTree != _trees->fsOf(to)) {
+			return makeError(GenericError::XDEV, "link");
+		}
+
+		return (*maybeTree)->link(*nodeById(from), linkName, *target);
+	}
 
     auto maybeNode = nodeById(from);
     if (!maybeNode) {
@@ -209,6 +301,10 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 
 kasofs::Result<void>
 Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode mode) {
+	if (isInTree(dir)) {
+		return move(user, dir, from, dir, to, mode);
+	}
+
 	auto maybeDirNode = nodeById(dir);
 	if (!maybeDirNode) {
 		return makeError(GenericError::BADF, "rename");
@@ -256,6 +352,9 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 
 		auto const sourceIsDir = isDirectory(*maybeSourceNode);
 		auto const targetIsDir = isDirectory(*maybeTargetNode);
+		if (isInTree(targetId)) {  // Something is mounted there
+			return makeError(GenericError::BUSY, "rename");
+		}
 		if (targetIsDir && !sourceIsDir) {
 			return makeError(GenericError::ISDIR, "rename");
 		}
@@ -282,7 +381,39 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 
 
 kasofs::Result<void>
+Vfs::move(User user, INode::Id fromDir, StringView from, INode::Id toDir, StringView to, RenameMode mode) {
+	if (!isInTree(fromDir) || !isInTree(toDir)) {
+		return makeError(GenericError::XDEV, "move");
+	}
+	for (auto const& dir : {fromDir, toDir}) {
+		if (auto maybeTree = treeOf(user, dir, Permissions::WRITE, "rename"); !maybeTree) {
+			return maybeTree.moveError();
+		}
+	}
+	for (auto const name : {from, to}) {
+		if (auto nameCheck = checkLinkName(name, "rename"); !nameCheck) {
+			return nameCheck;
+		}
+	}
+
+	return _trees->rename(fromDir, from, toDir, to, mode == RenameMode::Replace);
+}
+
+
+kasofs::Result<void>
 Vfs::unlink(User user, INode::Id fromDir, StringView name) {
+	if (isInTree(fromDir)) {
+		auto maybeTree = treeOf(user, fromDir, Permissions::WRITE, "unlink");
+		if (!maybeTree) {
+			return maybeTree.moveError();
+		}
+		if (auto nameCheck = checkLinkName(name, "unlink"); !nameCheck) {
+			return nameCheck;
+		}
+
+		return (*maybeTree)->remove(*nodeById(fromDir), name);
+	}
+
 	auto maybeDirNode = nodeById(fromDir);
 	if (!maybeDirNode) {
 		return makeError(GenericError::BADF, "unlink");
@@ -302,6 +433,10 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 		return Ok();
 
 	auto& entry = *maybeEntry;
+	if (isInTree(entry.nodeId)) {  // Something is mounted here
+		return makeError(GenericError::BUSY, "unlink");
+	}
+
 	auto maybeTargetNode = nodeById(entry.nodeId);
 	if (maybeTargetNode) {
 		auto& targetNode = *maybeTargetNode;
@@ -335,8 +470,49 @@ Vfs::removedLink(INode::Id dir, INode::Id nodeId) noexcept {
 }
 
 
+kasofs::Result<Entry>
+Vfs::find(INode::Id dirNodeId, StringView name) const {
+	if (isInTree(dirNodeId)) {
+		if (auto nameCheck = checkLinkName(name, "find"); !nameCheck) {
+			return nameCheck.moveError();
+		}
+		return _trees->find(dirNodeId, name);
+	}
+
+	auto maybeEntry = lookup(dirNodeId, name);
+	if (!maybeEntry) {
+		return makeError(GenericError::NOENT, "find");
+	}
+
+	return kasofs::Result<Entry>{types::okTag, *maybeEntry};
+}
+
+
+kasofs::Result<Entry>
+Vfs::step(INode::Id dir, StringView name) const {
+	if (kThisDir.equals(name)) {
+		return kasofs::Result<Entry>{types::okTag, Entry{kThisDir, dir}};
+	}
+	if (!kParentDir.equals(name)) {
+		return find(dir, name);
+	}
+
+	auto const maybeParent = parentOf(dir);
+	if (!maybeParent) {
+		return makeError(GenericError::NOENT, "walk");
+	}
+
+	return kasofs::Result<Entry>{types::okTag, Entry{kParentDir, *maybeParent}};
+}
+
+
 Optional<Entry>
-Vfs::lookup(INode::Id dirNodeId, StringView name) const noexcept {
+Vfs::lookup(INode::Id dirNodeId, StringView name) const {
+	if (isInTree(dirNodeId)) {
+		auto maybeFound = find(dirNodeId, name);
+		return maybeFound ? Optional<Entry>{*maybeFound} : none;
+	}
+
     auto const maybeNode = nodeById(dirNodeId);
     if (!maybeNode) {
         return none;
@@ -353,6 +529,10 @@ Vfs::lookup(INode::Id dirNodeId, StringView name) const noexcept {
 
 Optional<INode::Id>
 Vfs::parentOf(INode::Id dirNodeId) const noexcept {
+	if (isInTree(dirNodeId)) {
+		return _trees->parentOf(dirNodeId);
+	}
+
 	auto const entry = liveEntry(dirNodeId);
 	if (!entry || !entry->hasParent || entry->inode.nLinks == 0) {
 		return none;
@@ -363,7 +543,11 @@ Vfs::parentOf(INode::Id dirNodeId) const noexcept {
 
 
 Optional<Entry>
-Vfs::entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept {
+Vfs::entryOf(INode::Id dirNodeId, INode::Id nodeId) const {
+	if (isInTree(dirNodeId)) {
+		return _trees->entryOf(dirNodeId, nodeId);
+	}
+
 	auto const maybeNode = nodeById(dirNodeId);
 	if (!maybeNode) {
 		return none;
@@ -374,7 +558,11 @@ Vfs::entryOf(INode::Id dirNodeId, INode::Id nodeId) const noexcept {
 
 
 Optional<Entry>
-Vfs::entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept {
+Vfs::entryByLink(INode::Id dirNodeId, LinkId linkId) const {
+	if (isInTree(dirNodeId)) {
+		return _trees->entryByLink(dirNodeId, linkId);
+	}
+
 	auto const maybeNode = nodeById(dirNodeId);
 	if (!maybeNode) {
 		return none;
@@ -386,6 +574,11 @@ Vfs::entryByLink(INode::Id dirNodeId, LinkId linkId) const noexcept {
 
 Optional<INode>
 Vfs::nodeById(INode::Id id) const noexcept {
+	if (isInTree(id)) {
+		auto const maybeNode = _trees->stat(id);
+		return (maybeNode && (*maybeNode).nLinks > 0) ? maybeNode : none;
+	}
+
 	auto const entry = liveEntry(id);
 	if (!entry || entry->inode.nLinks == 0) {  // An unlinked node is not part of the tree
 		return none;
@@ -397,6 +590,10 @@ Vfs::nodeById(INode::Id id) const noexcept {
 
 Optional<INode>
 Vfs::liveNode(INode::Id id) const noexcept {
+	if (isInTree(id)) {
+		return _trees->stat(id);
+	}
+
 	auto const entry = liveEntry(id);
 	if (!entry) {
 		return none;
@@ -436,13 +633,33 @@ Vfs::findFsOf(INode const& vnode) const noexcept {
 
 kasofs::Result<void>
 Vfs::updateNode(INode::Id id, INode inode) {
+	if (!isInTree(id)) {
+		return storeNode(id, mv(inode));
+	}
+
+	auto const maybeNode = liveNode(id);
+	if (!maybeNode) {
+		return makeError(GenericError::BADF, "updateNode");
+	}
+
+	return _trees->fsOf(id)->setAttributes(*maybeNode, inode);
+}
+
+
+kasofs::Result<void>
+Vfs::storeNode(INode::Id id, INode inode) {
+	if (isInTree(id)) {
+		return Ok();
+	}
+
 	auto const entry = liveEntry(id);
 	if (!entry) {
 		return makeError(GenericError::BADF, "updateNode");
 	}
 
 	auto& existingNode = *entry;
-	if (existingNode.inode.fsTypeId != inode.fsTypeId || existingNode.inode.nodeTypeId != inode.nodeTypeId)
+	if (existingNode.inode.fsTypeId != inode.fsTypeId || existingNode.inode.nodeTypeId != inode.nodeTypeId ||
+		existingNode.inode.kind != inode.kind)
 		return makeError(GenericError::BADF, "updateNode");
 
 	// Links are managed by the VFS: a copy of a node taken before a link changed must not restore its count.
@@ -460,7 +677,7 @@ Vfs::open(User user, INode::Id fid, Permissions op) {
 	}
 
 	auto& vnode = *maybeNode;
-	if (!vnode.userCan(user, op)) {
+	if (!userCan(user, vnode, op)) {
 		return makeError(GenericError::PERM, "open");
 	}
 
@@ -475,7 +692,7 @@ Vfs::open(User user, INode::Id fid, Permissions op) {
 		return maybeOpenedFiledId.moveError();
 	}
 
-	updateNode(fid, vnode);  // The driver may update the node, such as its access time
+	storeNode(fid, vnode);  // The driver may update the node, such as its access time
 	pinNode(fid);  // An open file keeps its node alive, even if the node is unlinked
 
 	return kasofs::Result<File>{types::okTag, in_place, this, fid, *maybeOpenedFiledId, op};
@@ -485,6 +702,10 @@ Vfs::open(User user, INode::Id fid, Permissions op) {
 
 kasofs::Result<EntriesEnumerator>
 Vfs::enumerateDirectory(User user, INode::Id dirNodeId) {
+	if (isInTree(dirNodeId)) {
+		return makeError(SystemErrors::OPNOTSUPP, "enumerateDirectory");
+	}
+
     auto maybeNode = nodeById(dirNodeId);
     if (!maybeNode) {
 		return makeError(GenericError::BADF, "enumerateDirectory");
@@ -504,6 +725,44 @@ Vfs::enumerateDirectory(User user, INode::Id dirNodeId) {
 }
 
 
+kasofs::Result<void>
+Vfs::readDirectory(User user, INode::Id dirId, uint64 offset, EntryVisitor const& visitor) {
+	if (isInTree(dirId)) {
+		auto maybeTree = treeOf(user, dirId, Permissions::READ, "readDirectory");
+		if (!maybeTree) {
+			return maybeTree.moveError();
+		}
+
+		auto const dir = *nodeById(dirId);
+		return (*maybeTree)->readDirectory(dir, offset, [&](StringView name, INode const& node, uint64 next) {
+			auto described = node;
+			described.fsTypeId = dir.fsTypeId;
+			return visitor(Entry{name, INode::Id{TreeNodes::FirstIndex, 0xFFFFFFFF}}, described, next);
+		});
+	}
+
+	auto maybeEntries = enumerateDirectory(user, dirId);
+	if (!maybeEntries) {
+		return maybeEntries.moveError();
+	}
+
+	uint64 next = 0;
+	for (auto const entry : *maybeEntries) {
+		next += 1;
+		if (next <= offset) {
+			continue;
+		}
+
+		auto const maybeNode = nodeById(entry.nodeId);
+		if (maybeNode && !visitor(entry, *maybeNode, next)) {
+			break;
+		}
+	}
+
+	return Ok();
+}
+
+
 Optional<Filesystem*>
 Vfs::findFs(VfsId id) const noexcept {
 	if (id == DirFs::kTypeId) {
@@ -520,12 +779,108 @@ Vfs::findFs(VfsId id) const noexcept {
 
 kasofs::Result<INode::Id>
 Vfs::createDirectory(INode::Id where, StringView name, User user, FilePermissions perms) {
+	if (isInTree(where)) {
+		auto maybeTree = treeOf(user, where, Permissions::WRITE, "createDirectory");
+		if (!maybeTree) {
+			return maybeTree.moveError();
+		}
+		if (auto nameCheck = checkLinkName(name, "createDirectory:name"); !nameCheck) {
+			return nameCheck.moveError();
+		}
+
+		return (*maybeTree)->createDirectory(*nodeById(where), name, perms)
+				.then([&](INode&& node) { return _trees->add(where, name, mv(node)); })
+				.then([](Entry const& entry) { return INode::Id{entry.nodeId}; });
+	}
+
 	return mknode(where, name, DirFs::kTypeId, DirFs::kNodeType, user, perms);
+}
+
+
+kasofs::Result<File>
+Vfs::createFile(INode::Id where, StringView name, User user, FilePermissions perms, Permissions op) {
+	auto maybeTree = treeOf(user, where, Permissions::WRITE, "createFile");
+	if (!maybeTree) {
+		return maybeTree.moveError();
+	}
+	if (!isInTree(where)) {
+		return makeError(GenericError::PERM, "createFile");
+	}
+	if (auto nameCheck = checkLinkName(name, "createFile:name"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+
+	auto maybeFile = (*maybeTree)->createFile(*nodeById(where), name, perms, op);
+	if (!maybeFile) {
+		return maybeFile.moveError();
+	}
+
+	auto file = *maybeFile;
+	auto maybeEntry = _trees->add(where, name, mv(file.node));
+	if (!maybeEntry) {
+		(*maybeTree)->close(file.fid, file.node);
+		return maybeEntry.moveError();
+	}
+
+	auto const id = (*maybeEntry).nodeId;
+	pinNode(id);
+	return kasofs::Result<File>{types::okTag, in_place, this, id, file.fid, op};
+}
+
+
+kasofs::Result<INode::Id>
+Vfs::createSymlink(INode::Id where, StringView name, StringView target, User user) {
+	auto maybeTree = treeOf(user, where, Permissions::WRITE, "createSymlink");
+	if (!maybeTree) {
+		return maybeTree.moveError();
+	}
+	if (!isInTree(where)) {
+		return makeError(SystemErrors::OPNOTSUPP, "createSymlink");
+	}
+	if (auto nameCheck = checkLinkName(name, "createSymlink:name"); !nameCheck) {
+		return nameCheck.moveError();
+	}
+
+	return (*maybeTree)->createSymlink(*nodeById(where), name, target)
+			.then([&](INode&& node) { return _trees->add(where, name, mv(node)); })
+			.then([](Entry const& entry) { return INode::Id{entry.nodeId}; });
+}
+
+
+kasofs::Result<Filesystem::size_type>
+Vfs::readSymlink(INode::Id id, MutableMemoryView dest) {
+	auto const maybeNode = liveNode(id);
+	if (!maybeNode) {
+		return makeError(GenericError::NOENT, "readSymlink");
+	}
+	if (!isInTree(id)) {
+		return makeError(GenericError::INVAL, "readSymlink");
+	}
+
+	return _trees->fsOf(id)->readSymlink(*maybeNode, dest);
+}
+
+
+kasofs::Result<TreeFilesystem::Space>
+Vfs::space(INode::Id id) {
+	auto const maybeNode = liveNode(id);
+	if (!maybeNode) {
+		return makeError(GenericError::NOENT, "space");
+	}
+	if (!isInTree(id)) {
+		return makeError(SystemErrors::OPNOTSUPP, "space");
+	}
+
+	return _trees->fsOf(id)->space(*maybeNode);
 }
 
 
 kasofs::Result<INode::Id>
 Vfs::mknode(INode::Id where, StringView name, VfsId type, VfsNodeType nodeType, User owner, FilePermissions perms) {
+	if (isInTree(where)) {  // It has files of its own driver only: @see createFile
+		return makeError(GenericError::XDEV, "mkNode");
+	}
+
 	auto const maybeRoot = nodeById(where);
 	if (!maybeRoot) {
 		return makeError(GenericError::NOENT , "mkNode");
@@ -651,6 +1006,7 @@ Vfs::releaseNode(INode::Id id) noexcept {
 
 void
 Vfs::pinNode(INode::Id id) noexcept {
+	_trees->pin(id);  // Does nothing for other nodes
 	if (auto const entry = liveEntry(id)) {
 		entry->pins += 1;
 	}
@@ -659,6 +1015,7 @@ Vfs::pinNode(INode::Id id) noexcept {
 
 void
 Vfs::unpinNode(INode::Id id) noexcept {
+	_trees->unpin(id);
 	auto const entry = liveEntry(id);
 	if (!entry || entry->pins == 0) {
 		return;

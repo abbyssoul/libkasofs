@@ -42,6 +42,7 @@ DirFs::createNode(NodeType type, User owner, FilePermissions perms) {
 	}
 
 	INode node{type, owner, perms};
+	node.kind = NodeKind::Directory;
 	node.dataSize = 4096;
 	node.vfsData = nextId();
 	auto emplacement = _adjacencyList.try_emplace(node.vfsData, Entries{});

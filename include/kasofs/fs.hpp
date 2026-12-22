@@ -19,6 +19,9 @@
 #include <solace/result.hpp>
 #include <solace/error.hpp>
 #include <solace/mutableMemoryView.hpp>
+#include <solace/optional.hpp>
+
+#include <memory>  // std::shared_ptr
 
 
 namespace kasofs {
@@ -28,6 +31,23 @@ using Error = Solace::Error;
 
 template<typename T>
 using Result = Solace::Result<T, Error>;
+
+/**
+ * Content of an open file apart from the VFS, for I/O that may take long: unlike everything else of the VFS, it can be
+ * used from any thread, and by several at once. It stays open until it is destroyed, whatever happens to the file it was
+ * taken from, the driver or the VFS, so it must not refer to any of them.
+ * Offsets, sizes and errors are as for the functions of Filesystem with the same names.
+ */
+struct SharedContent {
+	using size_type = Solace::MemoryView::size_type;
+
+	virtual ~SharedContent();
+
+	virtual auto read(size_type offset, Solace::MutableMemoryView dest) -> Result<size_type> = 0;
+	virtual auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> = 0;
+	virtual auto sync() -> Result<void> = 0;
+};
+
 
 /**
  * A interface of a file system driver that implements IO operations..
@@ -43,6 +63,9 @@ struct Filesystem {
 	};
 
 	virtual ~Filesystem();
+
+	/// This driver as one that keeps directories, or nullptr if it only keeps the content of files.
+	virtual struct TreeFilesystem* asTree() noexcept { return nullptr; }
 
 	virtual FilePermissions defaultFilePermissions(NodeType type) const noexcept = 0;
 
@@ -85,6 +108,20 @@ struct Filesystem {
 	 * has no durable copy, such as RamFS, has nothing to do and succeeds.
 	 */
 	virtual auto sync(OpenFID fid, INode& node) -> Result<void>;
+
+	/**
+	 * Get the content of an open file for use by other threads.
+	 * @return The content, or a null pointer, as by default, if the driver does not support that. A driver that does
+	 * not wait for anything, such as RamFS, has no need to.
+	 */
+	virtual auto share(OpenFID fid) -> Result<std::shared_ptr<SharedContent>>;
+
+	/**
+	 * Read data at an offset only if that needs no waiting, for a driver that supports share.
+	 * @return As for read, or none if it would have to wait. Then the space given can have been written to.
+	 */
+	virtual auto readAtOnce(OpenFID fid, size_type offset, Solace::MutableMemoryView dest)
+		-> Result<Solace::Optional<size_type>>;
 };
 
 

@@ -1,0 +1,108 @@
+/*
+*  Copyright (C) Ivan Ryabov - All Rights Reserved
+*
+*  Unauthorized copying of this file, via any medium is strictly prohibited.
+*  Proprietary and confidential.
+*
+*  Written by Ivan Ryabov <abbyssoul@gmail.com>
+*/
+/*******************************************************************************
+ * KasoFS: Virtual filesystem driver that keeps directories
+ *	@file		treeFilesystem.hpp
+ ******************************************************************************/
+#pragma once
+#ifndef KASOFS_TREEFILESYSTEM_HPP
+#define KASOFS_TREEFILESYSTEM_HPP
+
+#include "fs.hpp"
+
+#include <functional>
+
+
+namespace kasofs {
+
+/**
+ * A driver that keeps a whole tree: directories as well as files, such as those on a disk. @see Vfs::mount
+ *
+ * The VFS asks such a driver each time instead of keeping copies, as others can change the tree too. Every node the
+ * driver returns has an INode::fileId, which is the same for the same file, and belongs to the caller until it is given
+ * back by destroyNode. The driver keeps that very file accessible until then, even if it is renamed or removed.
+ *
+ * The names it is given were checked: they are one path element, and not "." or "..".
+ */
+struct TreeFilesystem : public Filesystem {
+
+	/// Capacity of the storage, as statvfs(3) reports it.
+	struct Space {
+		Solace::uint64	blockSize{0};
+		Solace::uint64	blocks{0};
+		Solace::uint64	freeBlocks{0};
+		Solace::uint64	availableBlocks{0};  //!< Free blocks that users other than root can use.
+		Solace::uint64	files{0};
+		Solace::uint64	freeFiles{0};
+	};
+
+	/// A new file, which is open.
+	struct NewFile {
+		INode		node;
+		OpenFID		fid;
+	};
+
+	/**
+	 * Gets an entry of a directory: its name, its attributes, and the offset of the entry after it. The node is a
+	 * description only, that no operation accepts.
+	 * @return False to stop.
+	 */
+	using EntryVisitor = std::function<bool(Solace::StringView, INode const&, Solace::uint64)>;
+
+	TreeFilesystem* asTree() noexcept final { return this; }
+
+	/// The directory that the tree starts from.
+	virtual auto root() -> Result<INode> = 0;
+
+	/// Whether a user may ask for an operation. The driver can still fail it. EXEC of a directory is to look up names.
+	virtual bool userCan(User user, INode const& node, Permissions op) const noexcept = 0;
+
+	/// Current attributes of a node. It has no links if the file was removed.
+	virtual auto stat(INode const& node) noexcept -> Result<INode> = 0;
+
+	virtual auto lookup(INode const& dir, Solace::StringView name) -> Result<INode> = 0;
+
+	/// Make a file and open it. What its permissions allow does not matter for this first time, as in open(2).
+	virtual auto createFile(INode const& dir, Solace::StringView name, FilePermissions perms, Permissions op)
+		-> Result<NewFile> = 0;
+
+	virtual auto createDirectory(INode const& dir, Solace::StringView name, FilePermissions perms) -> Result<INode> = 0;
+
+	/// Make a symbolic link. Its target is any text: neither the driver nor the VFS follows it.
+	virtual auto createSymlink(INode const& dir, Solace::StringView name, Solace::StringView target) -> Result<INode> = 0;
+
+	/// Read the target of a symbolic link. @return Its length. It fails if the target does not fit.
+	virtual auto readSymlink(INode const& node, Solace::MutableMemoryView dest) -> Result<size_type> = 0;
+
+	/// Add a name to an existing file.
+	virtual auto link(INode const& dir, Solace::StringView name, INode const& target) -> Result<void> = 0;
+
+	/// Remove a name: that of a file or of an empty directory.
+	virtual auto remove(INode const& dir, Solace::StringView name) -> Result<void> = 0;
+
+	/// Rename or move, as rename(2) does. @param replaces Whether an existing target is replaced or an error.
+	virtual auto rename(INode const& fromDir, Solace::StringView from, INode const& toDir, Solace::StringView to,
+						bool replaces) -> Result<void> = 0;
+
+	/// Set the permissions and times of a node to those of 'wanted' that differ. Another owner is an error.
+	virtual auto setAttributes(INode const& node, INode const& wanted) -> Result<void> = 0;
+
+	/**
+	 * Go through the entries of a directory. "." and ".." are not among them.
+	 * @param offset 0 for the first entry, or an offset that the visitor was given, also by an earlier call. It stays
+	 * valid when other entries are added or removed.
+	 */
+	virtual auto readDirectory(INode const& dir, Solace::uint64 offset, EntryVisitor const& visitor) -> Result<void> = 0;
+
+	virtual auto space(INode const& node) -> Result<Space> = 0;
+};
+
+
+}  // namespace kasofs
+#endif  // KASOFS_TREEFILESYSTEM_HPP

@@ -8,6 +8,10 @@ set(TEST_SOURCE_FILES
         test_ramfs.cpp
     )
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND TEST_SOURCE_FILES test_hostfs.cpp)
+endif()
+
 find_package(GTest REQUIRED)
 
 add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})

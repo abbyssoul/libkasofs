@@ -96,8 +96,25 @@ struct File {
 	Result<void>
 	sync();
 
+	/**
+	 * Get the content for I/O on other threads, @see SharedContent. The offsets of this file do not apply to it.
+	 * @param op What it is needed for: the file must be open for that.
+	 * @return The content, or a null pointer if the file's driver does not support that.
+	 */
+	Result<std::shared_ptr<SharedContent>>
+	share(Permissions op);
+
+	/// Read at an offset if that needs no waiting, or return none. The read offset stays as it is.
+	Result<Solace::Optional<size_type>>
+	readAtOnce(size_type offset, Solace::MutableMemoryView dest);
+
 	/// Current state of the file's node. Changes made through other files or the VFS are seen.
 	Result<INode> stat() const noexcept;
+
+	INode::Id nodeId() const noexcept { return _nodeId; }
+
+	/// What the file is open for.
+	Permissions mode() const noexcept { return _op; }
 
 	/// Nodes are updated as each operation completes: there is nothing to flush.
 	void flush() noexcept {}

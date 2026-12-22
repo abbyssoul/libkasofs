@@ -1,0 +1,616 @@
+/*
+*  Copyright (C) Ivan Ryabov - All Rights Reserved
+*
+*  Unauthorized copying of this file, via any medium is strictly prohibited.
+*  Proprietary and confidential.
+*
+*  Written by Ivan Ryabov <abbyssoul@gmail.com>
+*/
+#include "kasofs/extras/hostDriver.hpp"
+
+#include <solace/posixErrorDomain.hpp>
+
+#include <cerrno>
+#include <cstdio>
+#include <limits>
+#include <string>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/fs.h>  // RENAME_NOREPLACE
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>  // preadv2
+#include <unistd.h>
+
+
+using namespace kasofs;
+using namespace Solace;
+
+
+namespace {
+
+/// A file descriptor that is closed with its owner.
+struct Descriptor {
+	explicit Descriptor(int descriptor) noexcept
+		: fd{descriptor}
+	{}
+
+	~Descriptor() {
+		if (fd >= 0) {
+			::close(fd);
+		}
+	}
+
+	Descriptor(Descriptor const&) = delete;
+	Descriptor& operator= (Descriptor const&) = delete;
+
+	explicit operator bool() const noexcept { return fd >= 0; }
+
+	int release() noexcept { return exchange(fd, -1); }
+
+	int fd;
+};
+
+
+/// Path of a file that is open, whatever its name is now. It leads to the file itself, also from an O_PATH descriptor.
+struct PathOf {
+	explicit PathOf(int fd) noexcept {
+		std::snprintf(value, sizeof(value), "/proc/self/fd/%d", fd);
+	}
+
+	char value[32];
+};
+
+
+std::string
+toString(StringView view) {
+	return std::string{view.data(), view.size()};
+}
+
+/// A node is represented by an O_PATH descriptor of its file. Such a one gives no access to the content.
+int
+fdOf(INode const& node) noexcept {
+	return static_cast<int>(node.vfsData);
+}
+
+int
+openFlags(Permissions op) noexcept {
+	auto const access = !op.can(Permissions::WRITE)
+			? O_RDONLY
+			: op.can(Permissions::READ) ? O_RDWR : O_WRONLY;
+
+	return access | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
+}
+
+NodeKind
+kindOf(mode_t mode) noexcept {
+	return S_ISREG(mode) ? NodeKind::File
+		 : S_ISDIR(mode) ? NodeKind::Directory
+		 : S_ISLNK(mode) ? NodeKind::Symlink
+						 : NodeKind::Special;
+}
+
+INode
+toNode(struct stat const& stats, int fd) noexcept {
+	auto const kind = kindOf(stats.st_mode);
+	auto node = INode{static_cast<VfsNodeType>(kind),
+					  User{stats.st_uid, stats.st_gid},
+					  FilePermissions{kind == NodeKind::Special ? 0 : static_cast<uint32>(stats.st_mode & 0777)}};
+	node.kind = kind;
+	node.fileId = stats.st_ino;
+	node.vfsData = static_cast<INode::VfsData>(fd);
+	node.nLinks = static_cast<uint32>(stats.st_nlink);
+	node.dataSize = static_cast<INode::size_type>(stats.st_size);
+	node.atime = static_cast<uint32>(stats.st_atim.tv_sec);
+	node.atimeNsec = static_cast<uint32>(stats.st_atim.tv_nsec);
+	node.mtime = static_cast<uint32>(stats.st_mtim.tv_sec);
+	node.mtimeNsec = static_cast<uint32>(stats.st_mtim.tv_nsec);
+	// Changes with the content, also when others change it
+	node.version = (node.mtime * 2654435761U) ^ node.mtimeNsec ^ static_cast<uint32>(stats.st_size);
+
+	return node;
+}
+
+/// Node of a file, which takes over the descriptor.
+kasofs::Result<INode>
+makeNode(Descriptor&& file, uint64 device, StringLiteral tag) noexcept {
+	struct stat stats;
+	if (!file || fstat(file.fd, &stats) != 0) {
+		return makeErrno(tag);
+	}
+	if (stats.st_dev != device) {  // Something is mounted here
+		return makeError(GenericError::XDEV, tag);
+	}
+
+	return kasofs::Result<INode>{types::okTag, toNode(stats, file.release())};
+}
+
+/// Look up a name in a directory, without following it.
+kasofs::Result<INode>
+nodeAt(INode const& dir, char const* name, uint64 device, StringLiteral tag) noexcept {
+	return makeNode(Descriptor{openat(fdOf(dir), name, O_PATH | O_NOFOLLOW | O_CLOEXEC)}, device, tag);
+}
+
+kasofs::Result<off_t>
+toOffset(Filesystem::size_type offset, StringLiteral tag) noexcept {
+	if (offset > static_cast<Filesystem::size_type>(std::numeric_limits<off_t>::max())) {
+		return makeError(GenericError::INVAL, tag);
+	}
+
+	return Ok(static_cast<off_t>(offset));
+}
+
+kasofs::Result<Filesystem::size_type>
+readFrom(int fd, Filesystem::size_type offset, MutableMemoryView dest) noexcept {
+	auto const position = toOffset(offset, "read");
+	if (!position) {
+		return Error{position.getError()};
+	}
+
+	while (true) {
+		auto const count = pread(fd, dest.dataAddress(), dest.size(), *position);
+		if (count >= 0) {
+			return Ok(static_cast<Filesystem::size_type>(count));
+		}
+		if (errno != EINTR) {
+			return makeErrno("read");
+		}
+	}
+}
+
+kasofs::Result<Filesystem::size_type>
+writeTo(int fd, Filesystem::size_type offset, MemoryView src) noexcept {
+	auto const position = toOffset(offset, "write");
+	if (!position) {
+		return Error{position.getError()};
+	}
+
+	Filesystem::size_type written = 0;
+	while (written < src.size()) {
+		auto const rest = src.slice(written, src.size());
+		auto const count = pwrite(fd, rest.dataAddress(), rest.size(), *position + static_cast<off_t>(written));
+		if (count > 0) {
+			written += static_cast<Filesystem::size_type>(count);
+		} else if (count == 0 || errno != EINTR) {
+			if (written > 0) {  // The next write gets the error
+				break;
+			}
+			return makeErrno("write");
+		}
+	}
+
+	return Ok(mv(written));
+}
+
+kasofs::Result<void>
+syncOf(int fd) noexcept {
+	if (fsync(fd) != 0) {
+		return makeErrno("sync");
+	}
+
+	return Ok();
+}
+
+
+/// An open file with a descriptor of its own.
+struct HostContent final : public SharedContent {
+	explicit HostContent(Descriptor&& file) noexcept
+		: _file{file.release()}
+	{}
+
+	kasofs::Result<size_type>
+	read(size_type offset, MutableMemoryView dest) override { return readFrom(_file.fd, offset, dest); }
+
+	kasofs::Result<size_type>
+	write(size_type offset, MemoryView src) override { return writeTo(_file.fd, offset, src); }
+
+	kasofs::Result<void>
+	sync() override { return syncOf(_file.fd); }
+
+private:
+	Descriptor	_file;
+};
+
+}  // anonymous namespace
+
+
+kasofs::Result<std::unique_ptr<HostFS>>
+HostFS::make(StringView path) {
+	auto root = Descriptor{::open(toString(path).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
+	struct stat stats;
+	if (!root || fstat(root.fd, &stats) != 0) {
+		return makeErrno("HostFS: directory");
+	}
+
+	// Open files are found by it: better to fail now than on every request
+	if (access(PathOf{root.fd}.value, F_OK) != 0) {
+		return makeErrno("HostFS: /proc is needed");
+	}
+
+	auto driver = std::unique_ptr<HostFS>{new HostFS{root.fd, stats.st_dev, geteuid()}};
+	root.release();
+
+	return Ok(mv(driver));
+}
+
+
+HostFS::~HostFS() {
+	::close(_root);
+}
+
+
+kasofs::Result<INode>
+HostFS::root() {
+	return makeNode(Descriptor{fcntl(_root, F_DUPFD_CLOEXEC, 0)}, _device, "HostFS::root");
+}
+
+
+bool
+HostFS::userCan(User user, INode const&, Permissions) const noexcept {
+	return user.uid == _uid;  // The kernel checks the rest: it knows more than the permission bits
+}
+
+
+kasofs::Result<INode>
+HostFS::stat(INode const& node) noexcept {
+	struct stat stats;
+	if (fstat(fdOf(node), &stats) != 0) {
+		return makeErrno("HostFS::stat");
+	}
+
+	return kasofs::Result<INode>{types::okTag, toNode(stats, fdOf(node))};
+}
+
+
+kasofs::Result<INode>
+HostFS::lookup(INode const& dir, StringView name) {
+	return nodeAt(dir, toString(name).c_str(), _device, "lookup");
+}
+
+
+kasofs::Result<TreeFilesystem::NewFile>
+HostFS::createFile(INode const& dir, StringView name, FilePermissions perms, Permissions op) {
+	auto const fileName = toString(name);
+	auto file = Descriptor{openat(fdOf(dir), fileName.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | openFlags(op),
+								  static_cast<mode_t>(perms.value & 0777))};
+	if (!file) {
+		return makeErrno("create");
+	}
+
+	auto maybeNode = makeNode(Descriptor{::open(PathOf{file.fd}.value, O_PATH | O_CLOEXEC)}, _device, "create");
+	if (!maybeNode) {
+		unlinkat(fdOf(dir), fileName.c_str(), 0);
+		return maybeNode.moveError();
+	}
+
+	return kasofs::Result<NewFile>{types::okTag, NewFile{*maybeNode, static_cast<OpenFID>(file.release())}};
+}
+
+
+kasofs::Result<INode>
+HostFS::createDirectory(INode const& dir, StringView name, FilePermissions perms) {
+	auto const dirName = toString(name);
+	if (mkdirat(fdOf(dir), dirName.c_str(), static_cast<mode_t>(perms.value & 0777)) != 0) {
+		return makeErrno("mkdir");
+	}
+
+	return nodeAt(dir, dirName.c_str(), _device, "mkdir");
+}
+
+
+kasofs::Result<INode>
+HostFS::createSymlink(INode const& dir, StringView name, StringView target) {
+	auto const linkName = toString(name);
+	if (target.contains('\0')) {
+		return makeError(GenericError::INVAL, "symlink");
+	}
+	if (symlinkat(toString(target).c_str(), fdOf(dir), linkName.c_str()) != 0) {
+		return makeErrno("symlink");
+	}
+
+	return nodeAt(dir, linkName.c_str(), _device, "symlink");
+}
+
+
+kasofs::Result<HostFS::size_type>
+HostFS::readSymlink(INode const& node, MutableMemoryView dest) {
+	if (node.kind != NodeKind::Symlink) {
+		return makeError(GenericError::INVAL, "readlink");
+	}
+
+	auto const length = readlinkat(fdOf(node), "", reinterpret_cast<char*>(dest.dataAddress()), dest.size());
+	if (length < 0) {
+		return makeErrno("readlink");
+	}
+	if (static_cast<size_type>(length) == dest.size()) {  // It may have been cut
+		return makeError(GenericError::RANGE, "readlink");
+	}
+
+	return Ok(static_cast<size_type>(length));
+}
+
+
+kasofs::Result<void>
+HostFS::link(INode const& dir, StringView name, INode const& target) {
+	if (target.kind == NodeKind::Symlink) {  // The path of its descriptor would be followed
+		return makeError(SystemErrors::OPNOTSUPP, "link: symbolic link");
+	}
+	if (linkat(AT_FDCWD, PathOf{fdOf(target)}.value, fdOf(dir), toString(name).c_str(), AT_SYMLINK_FOLLOW) != 0) {
+		return makeErrno("link");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::remove(INode const& dir, StringView name) {
+	auto const fileName = toString(name);
+	struct stat stats;
+	if (fstatat(fdOf(dir), fileName.c_str(), &stats, AT_SYMLINK_NOFOLLOW) != 0 ||
+		unlinkat(fdOf(dir), fileName.c_str(), S_ISDIR(stats.st_mode) ? AT_REMOVEDIR : 0) != 0) {
+		return makeErrno("remove");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::rename(INode const& fromDir, StringView from, INode const& toDir, StringView to, bool replaces) {
+	// Not every C library has a function for it
+	if (syscall(SYS_renameat2, fdOf(fromDir), toString(from).c_str(), fdOf(toDir), toString(to).c_str(),
+				replaces ? 0U : static_cast<unsigned>(RENAME_NOREPLACE)) != 0) {
+		return makeErrno("rename");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::setAttributes(INode const& node, INode const& wanted) {
+	struct stat stats;
+	if (fstat(fdOf(node), &stats) != 0) {
+		return makeErrno("setAttributes");
+	}
+
+	auto const now = toNode(stats, fdOf(node));
+	if (wanted.owner.uid != now.owner.uid || wanted.owner.gid != now.owner.gid || now.kind == NodeKind::Special) {
+		return makeError(GenericError::PERM, "setAttributes");
+	}
+
+	if (wanted.permissions != now.permissions) {
+		if (now.kind == NodeKind::Symlink) {
+			return makeError(SystemErrors::OPNOTSUPP, "setAttributes: symbolic link");
+		}
+
+		// The special bits of a directory are kept. A file never keeps, nor gets, those that make it run as its owner.
+		auto const special = S_ISDIR(stats.st_mode) ? (stats.st_mode & 07000) : 0;
+		if (chmod(PathOf{fdOf(node)}.value, special | (wanted.permissions.value & 0777)) != 0) {
+			return makeErrno("setAttributes: permissions");
+		}
+	}
+
+	auto const isSameAccess = (wanted.atime == now.atime && wanted.atimeNsec == now.atimeNsec);
+	auto const isSameChange = (wanted.mtime == now.mtime && wanted.mtimeNsec == now.mtimeNsec);
+	if (isSameAccess && isSameChange) {
+		return Ok();
+	}
+
+	timespec times[2];
+	times[0].tv_sec = wanted.atime;
+	times[0].tv_nsec = isSameAccess ? UTIME_OMIT : static_cast<long>(wanted.atimeNsec);  // NOLINT(runtime/int)
+	times[1].tv_sec = wanted.mtime;
+	times[1].tv_nsec = isSameChange ? UTIME_OMIT : static_cast<long>(wanted.mtimeNsec);  // NOLINT(runtime/int)
+	auto const result = (now.kind == NodeKind::Symlink)
+			? utimensat(fdOf(node), "", times, AT_EMPTY_PATH)
+			: utimensat(AT_FDCWD, PathOf{fdOf(node)}.value, times, 0);
+	if (result != 0) {
+		return makeErrno("setAttributes: times");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::readDirectory(INode const& dir, uint64 offset, EntryVisitor const& visitor) {
+	auto const position = toOffset(offset, "readDirectory");
+	if (!position) {
+		return Error{position.getError()};
+	}
+
+	auto file = Descriptor{::open(PathOf{fdOf(dir)}.value, O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+	if (!file) {
+		return makeErrno("readDirectory");
+	}
+
+	struct CloseDirectory {
+		void operator() (DIR* directory) const noexcept { closedir(directory); }
+	};
+	auto const stream = std::unique_ptr<DIR, CloseDirectory>{fdopendir(file.fd)};
+	if (!stream) {
+		return makeErrno("readDirectory");
+	}
+	file.release();
+
+	if (*position != 0) {
+		seekdir(stream.get(), *position);
+	}
+
+	while (true) {
+		errno = 0;
+		auto const* const entry = readdir(stream.get());  // NOLINT(runtime/threadsafe_fn): the stream is not shared
+		if (!entry) {
+			break;
+		}
+
+		auto const name = StringView{entry->d_name};
+		if (name.equals(".") || name.equals("..")) {
+			continue;
+		}
+
+		struct stat stats;
+		if (fstatat(dirfd(stream.get()), entry->d_name, &stats, AT_SYMLINK_NOFOLLOW) != 0) {
+			if (errno == ENOENT) {  // Removed a moment ago
+				continue;
+			}
+			return makeErrno("readDirectory: entry");
+		}
+		if (stats.st_dev != _device) {  // As for lookup
+			continue;
+		}
+
+		if (!visitor(name, toNode(stats, -1), static_cast<uint64>(entry->d_off))) {
+			return Ok();
+		}
+	}
+
+	if (errno != 0) {
+		return makeErrno("readDirectory");
+	}
+	return Ok();
+}
+
+
+kasofs::Result<TreeFilesystem::Space>
+HostFS::space(INode const& node) {
+	struct statvfs stats;
+	if (fstatvfs(fdOf(node), &stats) != 0) {
+		return makeErrno("space");
+	}
+
+	auto space = Space{};
+	space.blockSize = stats.f_frsize;
+	space.blocks = stats.f_blocks;
+	space.freeBlocks = stats.f_bfree;
+	space.availableBlocks = stats.f_bavail;
+	space.files = stats.f_files;
+	space.freeFiles = stats.f_ffree;
+
+	return Ok(mv(space));
+}
+
+
+kasofs::Result<INode>
+HostFS::createNode(NodeType, User, FilePermissions) {
+	return makeError(SystemErrors::OPNOTSUPP, "HostFS::createNode");
+}
+
+
+kasofs::Result<void>
+HostFS::destroyNode(INode& node) {
+	::close(fdOf(node));  // Nothing was written through it
+	return Ok();
+}
+
+
+kasofs::Result<HostFS::OpenFID>
+HostFS::open(INode& node, Permissions op) {
+	if (node.kind == NodeKind::Symlink) {
+		return makeError(SystemErrors::LOOP, "open: symbolic link");
+	}
+	if (node.kind == NodeKind::Special) {  // To open a device can have effects, and a pipe can wait
+		return makeError(GenericError::PERM, "open: not a file");
+	}
+
+	auto const fd = ::open(PathOf{fdOf(node)}.value, openFlags(op));
+	if (fd < 0) {
+		return makeErrno("open");
+	}
+
+	return Ok(static_cast<OpenFID>(fd));
+}
+
+
+kasofs::Result<HostFS::size_type>
+HostFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
+	return readFrom(static_cast<int>(fid), offset, dest);
+}
+
+
+kasofs::Result<HostFS::size_type>
+HostFS::write(OpenFID fid, INode&, size_type offset, MemoryView src) {
+	return writeTo(static_cast<int>(fid), offset, src);
+}
+
+
+kasofs::Result<std::shared_ptr<SharedContent>>
+HostFS::share(OpenFID fid) {
+	auto file = Descriptor{fcntl(static_cast<int>(fid), F_DUPFD_CLOEXEC, 0)};
+	if (!file) {
+		return makeErrno("share");
+	}
+
+	return kasofs::Result<std::shared_ptr<SharedContent>>{types::okTag, std::make_shared<HostContent>(mv(file))};
+}
+
+
+kasofs::Result<Optional<HostFS::size_type>>
+HostFS::readAtOnce([[maybe_unused]] OpenFID fid, size_type offset, [[maybe_unused]] MutableMemoryView dest) {
+	using Outcome = kasofs::Result<Optional<size_type>>;
+
+	auto const position = toOffset(offset, "read");
+	if (!position) {
+		return Error{position.getError()};
+	}
+
+#if defined(__GLIBC__) && defined(RWF_NOWAIT)
+	auto const fd = static_cast<int>(fid);
+	auto const space = iovec{dest.dataAddress(), dest.size()};
+	auto const count = preadv2(fd, &space, 1, *position, RWF_NOWAIT);
+	if (count >= 0) {
+		auto const size = static_cast<size_type>(count);
+		struct stat stats;  // Less than asked for is either all there is, or all there is in memory
+		if (size == dest.size() ||
+			(fstat(fd, &stats) == 0 && *position + static_cast<off_t>(count) >= stats.st_size)) {
+			return Outcome{types::okTag, Optional<size_type>{size}};
+		}
+	}
+#endif
+
+	return Outcome{types::okTag, Optional<size_type>{none}};  // Errors are for a read that waits to report
+}
+
+
+kasofs::Result<HostFS::size_type>
+HostFS::seek(OpenFID, INode&, size_type offset, SeekDirection direction) {
+	if (direction != SeekDirection::FromStart) {
+		return makeError(GenericError::INVAL, "seek: only from the start");
+	}
+
+	return toOffset(offset, "seek").then([](off_t position) { return static_cast<size_type>(position); });
+}
+
+
+kasofs::Result<void>
+HostFS::close(OpenFID fid, INode&) {
+	if (::close(static_cast<int>(fid)) != 0) {
+		return makeErrno("close");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::truncate(OpenFID fid, INode&, size_type size) {
+	auto const newSize = toOffset(size, "truncate");
+	if (!newSize) {
+		return Error{newSize.getError()};
+	}
+	if (ftruncate(static_cast<int>(fid), *newSize) != 0) {
+		return makeErrno("truncate");
+	}
+
+	return Ok();
+}
+
+
+kasofs::Result<void>
+HostFS::sync(OpenFID fid, INode&) {
+	return syncOf(static_cast<int>(fid));
+}

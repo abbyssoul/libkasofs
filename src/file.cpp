@@ -31,7 +31,7 @@ File::~File() {
 		auto node = *maybeNode;
 		if (auto maybeFs = _vfs->findFsOf(node)) {
 			(*maybeFs)->close(_fid, node);  // Nothing is left to report a close error to
-			_vfs->updateNode(_nodeId, node);
+			_vfs->storeNode(_nodeId, node);
 		}
 	}
 
@@ -58,7 +58,7 @@ File::update(StringLiteral tag, F&& operation) {
 
 	kasofs::Result<T> result = operation(**maybeFs, node);
 	if (result) {
-		_vfs->updateNode(_nodeId, node);
+		_vfs->storeNode(_nodeId, node);
 	}
 
 	return result;
@@ -131,6 +131,33 @@ kasofs::Result<void>
 File::sync() {
 	return update<void>("File::sync", [this](Filesystem& fs, INode& node) {
 		return fs.sync(_fid, node);
+	});
+}
+
+
+kasofs::Result<std::shared_ptr<SharedContent>>
+File::share(Permissions op) {
+	auto const isAllowed = op.can(Permissions::WRITE)
+			? _op.can(Permissions::WRITE)
+			: (_op.can(Permissions::READ) || _op.can(Permissions::EXEC));
+	if (!isAllowed) {
+		return makeError(GenericError::BADF, "File::share: not open for this");
+	}
+
+	return update<std::shared_ptr<SharedContent>>("File::share", [this](Filesystem& fs, INode&) {
+		return fs.share(_fid);
+	});
+}
+
+
+kasofs::Result<Optional<File::size_type>>
+File::readAtOnce(size_type offset, MutableMemoryView dest) {
+	if (!_op.can(Permissions::READ) && !_op.can(Permissions::EXEC)) {
+		return makeError(GenericError::BADF, "File::readAtOnce: not open for reading");
+	}
+
+	return update<Optional<size_type>>("File::readAtOnce", [this, offset, dest](Filesystem& fs, INode&) {
+		return fs.readAtOnce(_fid, offset, dest);
 	});
 }
 

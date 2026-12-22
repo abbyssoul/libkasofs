@@ -22,6 +22,9 @@ and tested on its own.
 - **Pluggable drivers.** A node's content is served by the filesystem driver it was created with. Drivers are
   registered with `Vfs::registerFilesystem<Driver>(...)`; directories are a built-in driver and
   [`RamFS`](include/kasofs/extras/ramfsDriver.hpp) keeps file content in memory.
+- **Directories of the host.** [`HostFS`](include/kasofs/extras/hostDriver.hpp) serves a directory of a Linux host with
+  everything in it, for reading and writing. `Vfs::mount` makes it appear in the tree. Other drivers can do the same for
+  trees of their own, see [mounted trees](docs/desing.md#mounted-trees).
 - **Node lifetime.** A node lives while it is linked into the tree or in use, such as by an open `File`: a file
   that is unlinked while open stays readable until it is closed, as on Unix. Then its driver destroys it.
   Node ids are never reused, so an id that outlived its node does not resolve to another one. The memory of a
@@ -41,7 +44,8 @@ and tested on its own.
 - **Unix permissions.** Each node has an owner, a group and `rwx` permissions. See
   [the permission model](docs/desing.md#permissions) for what is checked, and by which operations.
 - **Handles.** Open files and directory enumerators refer to the `Vfs`: it must outlive them, and must not be moved
-  while there are any. Changing a directory invalidates iterators over it. Nothing is synchronized between threads.
+  while there are any. Changing a directory invalidates iterators over it. Nothing is synchronized between threads,
+  except for what `File::share` returns: the content of an open file, for I/O that would make one thread wait.
 - **Errors are values.** Every operation returns `Result<T, Error>` with a POSIX error code.
 
 Note: unlike libsolace, the `Vfs` uses standard containers for its node table and driver registry, so they
@@ -57,6 +61,16 @@ auto vfs = kasofs::Vfs{owner};
 auto const ramFs = vfs.registerFilesystem<kasofs::RamFS>(1024 * 1024);  // In-memory files, up to 1 MiB
 auto const dir = vfs.createDirectory(vfs.rootId(), "ram", owner);
 auto const file = vfs.mknode(*dir, "notes", *ramFs, kasofs::RamFS::kNodeType, owner);
+```
+
+To serve a directory of the host as `/files`, to the user who runs the program:
+
+```cpp
+#include <kasofs/extras/hostDriver.hpp>
+
+auto host = kasofs::HostFS::make("/srv/files");
+auto const hostFs = vfs.registerFilesystem(host.moveResult());
+vfs.mount(vfs.rootId(), "files", *hostFs);
 ```
 
 See [examples/ram_vfs.cpp](examples/ram_vfs.cpp), and libapsio's `mock-9p` example to serve a tree over 9P.

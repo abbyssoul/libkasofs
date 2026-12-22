@@ -24,6 +24,15 @@ namespace kasofs {
 using VfsId = Solace::uint32;
 using VfsNodeType = Solace::uint32;
 
+/// What a node is, whichever driver it belongs to.
+enum class NodeKind : Solace::byte {
+	File,
+	Directory,
+	Symlink,  //!< Symbolic link. The VFS never follows it
+	Special,  //!< Something else, such as a device. It can not be opened
+};
+
+
 /**
  * Node of a virtual file system
  */
@@ -58,18 +67,24 @@ struct INode {
 
 	VfsId				fsTypeId;			//!< Id of the vfs type of the node.
 	VfsNodeType			nodeTypeId;			//!< FS specific type of the node.
+	NodeKind			kind{NodeKind::File};
 
     User                owner;              //!< Owner of the node
     FilePermissions     permissions;        //!< Permissions and flags
 
     Solace::uint32      atime{0};           //!< last read time
     Solace::uint32      mtime{0};           //!< last write time
+	Solace::uint32      atimeNsec{0};       //!< Nanoseconds of the last read time
+	Solace::uint32      mtimeNsec{0};       //!< Nanoseconds of the last write time
 
 	Solace::uint32      nLinks{0};			//!< Number of links to this node from other nodes / direcotries
 
 	Solace::uint32      version{0};         //!< Version of the node
 	VfsData				vfsData{0};			//!< Data storage used by vfs.
 	size_type			dataSize{0};		//!< Size of the data stored by vfs
+
+	/// Identity of the file, which its driver keeps longer than the VFS has a node for it. 0 if the node is the file.
+	Solace::uint64		fileId{0};
 
 public:
 
@@ -87,6 +102,7 @@ public:
 
 		swap(fsTypeId, rhs.fsTypeId);
 		swap(nodeTypeId, rhs.nodeTypeId);
+		swap(kind, rhs.kind);
 
 		swap(owner, rhs.owner);
 		swap(permissions, rhs.permissions);
@@ -95,9 +111,12 @@ public:
 
 		swap(atime, rhs.atime);
 		swap(mtime, rhs.mtime);
+		swap(atimeNsec, rhs.atimeNsec);
+		swap(mtimeNsec, rhs.mtimeNsec);
 
 		swap(vfsData, rhs.vfsData);
 		swap(dataSize, rhs.dataSize);
+		swap(fileId, rhs.fileId);
 
 		return *this;
 	}

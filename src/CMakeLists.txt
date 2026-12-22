@@ -3,8 +3,14 @@ set(SOURCE_FILES
     file.cpp
     vinode.cpp
     directoryDriver.cpp
+    treeNodes.cpp
     extras/ramfsDriver.cpp
     )
+
+# Files of the host are served through features that only Linux has
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND SOURCE_FILES extras/hostDriver.cpp)
+endif()
 
 add_library(${PROJECT_NAME} ${SOURCE_FILES})
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)

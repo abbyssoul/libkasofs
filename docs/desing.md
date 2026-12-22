@@ -32,6 +32,45 @@ offset. A read at or past the end returns nothing.
 end leaves a gap that reads as zeros and counts as data. The memory allocated can be up to twice the size of the data,
 as growing files get room to grow further.
 
+A read or a write can take long. A driver that implements `share` lets other threads do it: a `SharedContent` refers to
+nothing but the content, so it stays usable when the file is closed or the VFS is gone. `readAtOnce` reads what needs no
+waiting, so a caller can avoid the other thread for it. Everything else belongs to the thread of the VFS.
+
+## Mounted trees
+
+A driver that keeps directories itself implements `TreeFilesystem`. `Vfs::mount` links its root to a name in a directory
+in memory. The mount stays as long as the VFS: there is no unmount, and the name can not be removed or renamed.
+
+The driver alone knows what the tree contains, and it can change at any time without the VFS being told. So the VFS asks
+each time: every lookup, listing and `nodeById` goes to the driver, and nothing is cached. What the VFS does keep is a
+table of the nodes in use, `TreeNodes`:
+
+- A node is made when its file is looked up. The same file has the same node as long as it is in the table, whatever name
+  it was found by. The driver tells files apart by `INode::fileId`.
+- A node stays while something holds it: an open file, a `Vfs::Hold`, or a directory below it. After that, the last 128
+  are kept, so that a caller can use an id it has just got. To keep an id for longer, take a `Hold`.
+- Ids of these nodes have an index of 0x80000000 or more. A file that is dropped from the table and found again has
+  another id. Use `fileId` to recognise a file over time.
+- The parent of a directory is the one it was last found in. `..` from a directory that others have moved leads to the
+  old parent until the directory is looked up at its new place.
+
+Files can be moved between directories of one tree with `Vfs::move`. Between trees, and between directories in memory,
+that is `EXDEV`.
+
+### HostFS
+
+Each node is an `O_PATH` descriptor, which stands for the file itself and not for its name. All operations start from
+such a descriptor with a single name, so no path is ever resolved and nobody can swap a directory for a link in between.
+
+- **Never outside.** Symbolic links are shown as such and never followed. Files of another file system, such as what is
+  mounted below the directory, are hidden: their inode numbers could be the same as those of other files.
+- **One user.** Only the user that the process runs as is let in, and the kernel decides what they can do, access control
+  lists included. To serve several users, the process would have to change its identity for each request.
+- **Special files.** Devices, pipes and sockets are listed without permissions and can not be opened. None can be made.
+- **Set-user-id** bits are not shown, and are dropped when the permissions of a file are changed.
+- **Limits.** Each node in use takes a descriptor and each open file another one. The umask limits the permissions of new
+  files. Extended attributes are not shown. `/proc` has to be mounted.
+
 ## Permissions
 
 A user has one uid and one gid. The owner's permissions apply if the uid is the same, otherwise the group's if the gid
@@ -43,6 +82,8 @@ is, otherwise those for others. No uid is special: 0 has no extra rights.
 | `open` | The permissions it is opened with. They are not checked again for the open file |
 | `enumerateDirectory` | Read on the directory |
 | `mknode`, `createDirectory`, `link`, `unlink`, `rename` | Write on the directory. Nothing on the file itself |
+
+In a mounted tree the driver decides instead, with `userCan` and by refusing the operation itself.
 
 A new node belongs to the user who makes it, and its permissions are limited by those of its directory.
 

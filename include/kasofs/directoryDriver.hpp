@@ -228,9 +228,10 @@ private:
 };
 
 
+/// Whether the node is a directory, in memory or of a mounted tree.
 inline constexpr
 bool isDirectory(INode const& vnode) noexcept {
-	return ((vnode.fsTypeId == DirFs::kTypeId) && DirFs::isDirectoryNode(vnode));
+	return (vnode.kind == NodeKind::Directory);
 }
 
 

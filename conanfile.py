@@ -107,6 +107,7 @@ class LibkasofsConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["PKG_CONFIG"] = False
         tc.cache_variables["KASOFS_BUILD_TESTS"] = self._with_tests
+        tc.variables["KASOFS_BUILD_TESTS"] = self._with_tests
         tc.cache_variables["KASOFS_BUILD_EXAMPLES"] = False
         tc.generate()
 
