@@ -20,11 +20,6 @@ using namespace kasofs;
 using namespace Solace;
 
 
-StringLiteral const Vfs::kThisDir{"."};
-StringLiteral const Vfs::kParentDir("..");
-
-
-
 Filesystem::~Filesystem() = default;
 
 

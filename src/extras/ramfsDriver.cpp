@@ -10,6 +10,7 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <ctime>  // std::time
 #include <new>  // std::bad_alloc
 #include <stdexcept>  // std::length_error
 
@@ -18,11 +19,8 @@ using namespace kasofs;
 using namespace Solace;
 
 
-VfsNodeType const RamFS::kNodeType{3213};
-
-
 uint32 nodeEpochTime() noexcept {
-	return time(nullptr);
+	return static_cast<uint32>(std::time(nullptr));
 }
 
 

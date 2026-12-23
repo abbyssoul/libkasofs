@@ -86,8 +86,8 @@ namespace kasofs {
  *
  */
 struct Vfs {
-	static Solace::StringLiteral const kThisDir;
-	static Solace::StringLiteral const kParentDir;
+	static constexpr Solace::StringLiteral kThisDir{"."};
+	static constexpr Solace::StringLiteral kParentDir{".."};
 
 	using size_type = std::vector<INode>::size_type;
 

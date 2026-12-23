@@ -55,13 +55,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # The recipe derives its version from `git describe`
 
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: Install Conan
-        run: python -m pip install --upgrade conan
+        run: python -m pip install conan==2.34.0
 
       - name: Select compiler
         if: matrix.config.cc
@@ -73,16 +75,17 @@ jobs:
       - name: Detect Conan profile
         run: conan profile detect --force
 
-      - name: Export unreleased dependencies
-        shell: bash
-        run: bash ci/export-deps.sh
-
+      # Before the export: restoring replaces the index of the cache, so newer recipes in it would be lost
       - name: Cache Conan packages
         uses: actions/cache@v6
         with:
           path: ~/.conan2/p
-          key: conan-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-${{ matrix.cppstd || 17 }}-${{ matrix.build_type }}-${{ hashFiles('conanfile.py') }}
-          restore-keys: conan-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-${{ matrix.cppstd || 17 }}-${{ matrix.build_type }}-
+          key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-${{ matrix.cppstd || 17 }}-${{ matrix.build_type }}-${{ matrix.shared }}-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
+          restore-keys: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-${{ matrix.cppstd || 17 }}-${{ matrix.build_type }}-
+
+      - name: Export unreleased dependencies
+        shell: bash
+        run: bash ci/export-deps.sh
 
       - name: Build, test and package
         shell: bash
@@ -104,10 +107,12 @@ jobs:
       CXX: clang++
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # The recipe derives its version from `git describe`
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: python -m pip install --upgrade conan ninja
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0
       - run: conan profile detect --force
       - run: bash ci/export-deps.sh
       - name: Build and run tests

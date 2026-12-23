@@ -25,9 +25,9 @@ namespace kasofs {
  * @brief Single operation permission
  */
 struct Permissions {
-    static Solace::byte const READ  = 0x4;		/* mode bit for read permission */
-    static Solace::byte const WRITE = 0x2;		/* mode bit for write permission */
-    static Solace::byte const EXEC  = 0x1;		/* mode bit for execute permission */
+    static constexpr Solace::byte READ  = 0x4;		/* mode bit for read permission */
+    static constexpr Solace::byte WRITE = 0x2;		/* mode bit for write permission */
+    static constexpr Solace::byte EXEC  = 0x1;		/* mode bit for execute permission */
 
     constexpr Permissions() noexcept
         : value{0}
@@ -94,9 +94,9 @@ void swap(User& lhs, User& rhs) noexcept {
  * Unix style file permission for {Owner, Owner's group, Others}
  */
 struct FilePermissions {
-	static Solace::uint32 const USER  = 0700;		/// mode bits for user permissions
-	static Solace::uint32 const GROUP = 0070;		/// mode bits for group permissions
-	static Solace::uint32 const OTHER = 0007;		/// mode bits for other permissions
+	static constexpr Solace::uint32 USER  = 0700;		/// mode bits for user permissions
+	static constexpr Solace::uint32 GROUP = 0070;		/// mode bits for group permissions
+	static constexpr Solace::uint32 OTHER = 0007;		/// mode bits for other permissions
 
 	constexpr FilePermissions(Solace::uint32 perm) noexcept
 		: value{perm}

@@ -147,8 +147,8 @@ struct DirFs final : public Filesystem {
 
 	using Entries = EntriesEnumerator::Entries;
 
-	static VfsId const kTypeId;
-	static VfsNodeType const kNodeType;
+	static constexpr VfsId kTypeId{0};
+	static constexpr VfsNodeType kNodeType{0};
 
 
 	Result<INode>

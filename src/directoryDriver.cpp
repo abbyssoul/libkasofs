@@ -16,9 +16,6 @@
 using namespace kasofs;
 using namespace Solace;
 
-VfsId const DirFs::kTypeId{0};
-VfsNodeType const DirFs::kNodeType{0};
-
 
 namespace kasofs {  // to make sure ADL works
 

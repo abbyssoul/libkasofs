@@ -458,7 +458,7 @@ TEST_F(MockFsTest, unlinkingOpenFileRemovesNodeFromIndex) {
 	char msg[] = "other-message";
 	auto& file = *maybeOpenedFile;
 	EXPECT_TRUE(file.write(wrapMemory(msg)));
-	EXPECT_EQ(sizeof(msg), file.size());
+	EXPECT_EQ(sizeof(msg), file.size().unwrap());
 }
 
 

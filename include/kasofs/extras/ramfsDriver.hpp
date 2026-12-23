@@ -35,7 +35,7 @@ namespace kasofs {
  */
 struct RamFS final : public kasofs::Filesystem {
 
-	static VfsNodeType const kNodeType;
+	static constexpr VfsNodeType kNodeType{3213};
 
 	/// How much data to keep, in bytes.
 	struct Limits {
