@@ -91,7 +91,7 @@ class LibkasofsConan(ConanFile):
         cmake_layout(self)
 
     def requirements(self):
-        self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True)
+        self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
 
     def validate(self):
         check_min_cppstd(self, self._min_cppstd)
