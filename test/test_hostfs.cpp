@@ -244,6 +244,100 @@ TEST_F(HostFsTest, readsAtOnceAllOrNothing) {
 	EXPECT_TRUE((*all).isNone() || **all == buffer.size());  // Less would look like the end of the file
 }
 
+/// A pipe that holds as much as asked for, or a bit more.
+struct Pipe {
+	explicit Pipe(int capacity) {
+		EXPECT_EQ(0, pipe2(ends, O_CLOEXEC));
+		EXPECT_LE(capacity, fcntl(ends[1], F_SETPIPE_SZ, capacity));
+	}
+
+	~Pipe() {
+		::close(ends[0]);
+		::close(ends[1]);
+	}
+
+	std::string take(size_t size) const {
+		auto text = std::string(size, '\0');
+		auto const count = ::read(ends[0], text.data(), text.size());
+		return text.substr(0, static_cast<size_t>(std::max<ssize_t>(0, count)));
+	}
+
+	int ends[2]{-1, -1};
+};
+
+
+TEST_F(HostFsTest, splicesIntoAPipe) {
+	put("notes", "hello");
+	auto file = vfs->open(me, idOf("notes"), Permissions::READ);
+	ASSERT_TRUE(file.isOk());
+	auto maybeContent = (*file).share(Permissions::READ);
+	ASSERT_TRUE(maybeContent.isOk());
+	auto& content = **maybeContent;
+
+	auto const pipe = Pipe{64 * 1024};
+	auto const some = content.splice(1, 3, pipe.ends[1]);
+	ASSERT_TRUE(some.isOk());
+	ASSERT_TRUE((*some).isSome());
+	EXPECT_EQ(3U, **some);
+	EXPECT_EQ("ell", pipe.take(16));
+
+	auto const rest = content.splice(3, 1024 * 1024, pipe.ends[1]);  // More than there is
+	ASSERT_TRUE(rest.isOk());
+	EXPECT_EQ(2U, **rest);
+	EXPECT_EQ("lo", pipe.take(16));
+
+	auto const past = content.splice(100, 5, pipe.ends[1]);
+	ASSERT_TRUE(past.isOk());
+	EXPECT_EQ(0U, **past);
+	EXPECT_TRUE(content.splice(~uint64{0}, 1, pipe.ends[1]).isError());
+}
+
+TEST_F(HostFsTest, splicesNoMoreThanThePipeHolds) {
+	constexpr size_t Capacity = 64 * 1024;
+	auto text = std::string(4 * Capacity, '\0');
+	for (size_t i = 0; i < text.size(); ++i) {
+		text[i] = static_cast<char>('a' + (i / 7) % 26);
+	}
+	put("big", text);
+	auto file = vfs->open(me, idOf("big"), Permissions::READ);
+	ASSERT_TRUE(file.isOk());
+	auto maybeContent = (*file).share(Permissions::READ);
+	ASSERT_TRUE(maybeContent.isOk());
+
+	auto const pipe = Pipe{Capacity};
+	constexpr size_t Offset = 1001;  // A page that is used in part takes as much space as a whole one
+	auto const moved = (**maybeContent).splice(Offset, text.size() - Offset, pipe.ends[1]);
+	ASSERT_TRUE(moved.isOk());
+	auto const size = **moved;
+	EXPECT_LT(0U, size);
+	EXPECT_GE(Capacity, size);
+
+	auto const more = (**maybeContent).splice(0, 1, pipe.ends[1]);  // Full: must not wait
+	ASSERT_TRUE(more.isOk());
+	EXPECT_TRUE((*more).isNone());
+
+	std::string taken;
+	while (taken.size() < size) {
+		auto const part = pipe.take(size - taken.size());
+		ASSERT_FALSE(part.empty());
+		taken += part;
+	}
+	EXPECT_EQ(text.substr(Offset, size), taken);
+}
+
+TEST_F(HostFsTest, splicedDataKeepsItsSizeWhenTheFileIsTruncated) {
+	put("notes", std::string(10000, 'x'));
+	auto file = vfs->open(me, idOf("notes"), ReadWrite);
+	ASSERT_TRUE(file.isOk());
+	auto maybeContent = (*file).share(Permissions::READ);
+	ASSERT_TRUE(maybeContent.isOk());
+
+	auto const pipe = Pipe{64 * 1024};
+	ASSERT_EQ(10000U, **(**maybeContent).splice(0, 10000, pipe.ends[1]));
+	ASSERT_TRUE((*file).truncate(0).isOk());
+	EXPECT_EQ(10000U, pipe.take(20000).size());
+}
+
 TEST_F(HostFsTest, otherFileSystemsAreHidden) {
 	auto maybeDriver = HostFS::make("/");
 	ASSERT_TRUE(maybeDriver.isOk());

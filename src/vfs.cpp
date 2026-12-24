@@ -50,6 +50,12 @@ Filesystem::readAtOnce(OpenFID, size_type, MutableMemoryView) {
 SharedContent::~SharedContent() = default;
 
 
+kasofs::Result<Optional<SharedContent::size_type>>
+SharedContent::splice(size_type, size_type, int) {
+	return kasofs::Result<Optional<size_type>>{types::okTag, Optional<size_type>{none}};
+}
+
+
 EntriesEnumerator::~EntriesEnumerator() {
 	if (_vfs) {  // Not moved from
 		_vfs->unpinNode(_dirId);

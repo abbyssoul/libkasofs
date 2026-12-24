@@ -184,6 +184,34 @@ writeTo(int fd, Filesystem::size_type offset, MemoryView src) noexcept {
 	return Ok(mv(written));
 }
 
+/// @see SharedContent::splice
+kasofs::Result<Optional<Filesystem::size_type>>
+spliceFrom(int fd, Filesystem::size_type offset, Filesystem::size_type count, int pipe) noexcept {
+	using Outcome = kasofs::Result<Optional<Filesystem::size_type>>;
+
+	auto const start = toOffset(offset, "read");
+	if (!start) {
+		return Error{start.getError()};
+	}
+
+	off64_t position = *start;
+	Filesystem::size_type moved = 0;
+	while (moved < count) {
+		auto const size = ::splice(fd, &position, pipe, nullptr, count - moved, SPLICE_F_NONBLOCK);
+		if (size > 0) {
+			moved += static_cast<Filesystem::size_type>(size);
+		} else if (size == 0 || moved > 0) {  // The end, or a full pipe. An error is for the read of the rest to report.
+			break;
+		} else if (errno == EINVAL || errno == EAGAIN) {  // Not for this file system, or no space at all
+			return Outcome{types::okTag, Optional<Filesystem::size_type>{none}};
+		} else if (errno != EINTR) {
+			return makeErrno("read");
+		}
+	}
+
+	return Outcome{types::okTag, Optional<Filesystem::size_type>{moved}};
+}
+
 kasofs::Result<void>
 syncOf(int fd) noexcept {
 	if (fsync(fd) != 0) {
@@ -208,6 +236,9 @@ struct HostContent final : public SharedContent {
 
 	kasofs::Result<void>
 	sync() override { return syncOf(_file.fd); }
+
+	kasofs::Result<Optional<size_type>>
+	splice(size_type offset, size_type count, int pipe) override { return spliceFrom(_file.fd, offset, count, pipe); }
 
 private:
 	Descriptor	_file;

@@ -33,8 +33,9 @@ end leaves a gap that reads as zeros and counts as data. The memory allocated ca
 as growing files get room to grow further.
 
 A read or a write can take long. A driver that implements `share` lets other threads do it: a `SharedContent` refers to
-nothing but the content, so it stays usable when the file is closed or the VFS is gone. `readAtOnce` reads what needs no
-waiting, so a caller can avoid the other thread for it. Everything else belongs to the thread of the VFS.
+nothing but the content, so it stays usable when the file is closed or the VFS is gone. Its `splice` puts data into a
+pipe without copying it, if the driver supports that, so that a server can send it on. `HostFS` does. `readAtOnce` reads
+what needs no waiting, so a caller can avoid the other thread for it. Everything else belongs to the thread of the VFS.
 
 ## Mounted trees
 

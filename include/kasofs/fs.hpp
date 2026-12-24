@@ -46,6 +46,19 @@ struct SharedContent {
 	virtual auto read(size_type offset, Solace::MutableMemoryView dest) -> Result<size_type> = 0;
 	virtual auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> = 0;
 	virtual auto sync() -> Result<void> = 0;
+
+	/**
+	 * Put data into a pipe without copying it, to send it on with splice(2). For a driver whose data is in files of the
+	 * host: others, and hosts without splice, keep the default.
+	 * What is in the pipe stays as long as it is when the file is truncated later. It is not a snapshot: its bytes can
+	 * still change when the file is written to.
+	 * @param offset Where to begin to read.
+	 * @param count Number of bytes wanted.
+	 * @param pipe Descriptor of the end of a pipe that is written to. This does not wait for space in it.
+	 * @return Number of bytes put into the pipe, or none if that is not supported, and then the pipe is as it was. Fewer
+	 * than wanted means the end of the data or a full pipe: a read of the rest tells which.
+	 */
+	virtual auto splice(size_type offset, size_type count, int pipe) -> Result<Solace::Optional<size_type>>;
 };
 
 
