@@ -79,6 +79,25 @@ struct TreeNodes {
 	Result<void>
 	rename(INode::Id fromDir, Solace::StringView from, INode::Id toDir, Solace::StringView to, bool replaces);
 
+	/// Node of the file with a name in a directory, if there is one already. This makes none.
+	Solace::Optional<INode::Id>
+	knownAs(INode::Id dir, Solace::StringView name) const;
+
+	/// Node of a file, if there is one already.
+	Solace::Optional<INode::Id>
+	knownFile(VfsId fsId, Solace::uint64 fileId) const noexcept;
+
+	/// Have the driver report changes of a node until there were as many calls of unwatch.
+	Result<void>
+	watch(INode::Id id);
+
+	void unwatch(INode::Id id) noexcept;
+
+	bool isWatched(INode::Id id) const noexcept;
+
+	/// INode::fileId of the node, which must exist.
+	Solace::uint64 fileIdOf(INode::Id id) const noexcept { return slotOf(id)->inode.fileId; }
+
 	void pin(INode::Id id) noexcept;
 	void unpin(INode::Id id);
 
@@ -95,6 +114,7 @@ private:
 		INode				inode{0, User{0, 0}, FilePermissions{0}};
 		Solace::uint32		gen{0};  //!< Ids of the nodes that a slot had before have another one
 		Solace::uint32		pins{0};
+		Solace::uint32		watches{0};
 		bool				isRoot{false};
 		bool				hasParent{false};  //!< Directories only
 		INode::Id			parent{0, 0};  //!< It is pinned, if it is a tree node

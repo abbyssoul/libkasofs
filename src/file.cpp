@@ -101,7 +101,7 @@ File::write(MemoryView src) {
 		return makeError(GenericError::BADF, "File::write: not open for writing");
 	}
 
-	return update<size_type>("File::write", [this, src](Filesystem& fs, INode& node) {
+	auto written = update<size_type>("File::write", [this, src](Filesystem& fs, INode& node) {
 		return fs.write(_fid, node, _writeOffset, src)
 				.then([this, &node](size_type bytesTransferred) {
 					_writeOffset += bytesTransferred;
@@ -109,6 +109,11 @@ File::write(MemoryView src) {
 					return bytesTransferred;
 				});
 	});
+	if (_vfs) {  // One that failed can have changed something too
+		_vfs->changed(_nodeId, ChangeKind::Content);
+	}
+
+	return written;
 }
 
 
@@ -118,12 +123,17 @@ File::truncate(size_type size) {
 		return makeError(GenericError::BADF, "File::truncate: not open for writing");
 	}
 
-	return update<void>("File::truncate", [this, size](Filesystem& fs, INode& node) {
+	auto truncated = update<void>("File::truncate", [this, size](Filesystem& fs, INode& node) {
 		return fs.truncate(_fid, node, size)
 				.then([&node]() {
 					node.version += 1;  // Content changed
 				});
 	});
+	if (_vfs) {
+		_vfs->changed(_nodeId, ChangeKind::Content);
+	}
+
+	return truncated;
 }
 
 

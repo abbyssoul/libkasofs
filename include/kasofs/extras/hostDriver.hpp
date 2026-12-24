@@ -63,6 +63,17 @@ struct HostFS final : public TreeFilesystem {
 	Result<void> readDirectory(INode const& dir, Solace::uint64 offset, EntryVisitor const& visitor) override;
 	Result<Space> space(INode const& node) override;
 
+	/**
+	 * Uses fanotify, which needs no privileges since Linux 5.13. A sandbox can forbid it, and some file systems do not
+	 * support it. Not noticed are writes through a mapping (mmap) until the file is unmapped, and changes that this process
+	 * makes in another way than with a VFS.
+	 */
+	Result<void> watch(INode const& node) override;
+	void unwatch(INode const& node) noexcept override;
+	void takeChanges(ChangeVisitor const& visitor) override;
+	int changesDescriptor() const noexcept override;
+	Solace::uint64 volume() const noexcept override { return _device; }
+
 	// Filesystem interface
 	FilePermissions defaultFilePermissions(NodeType) const noexcept override { return {0666}; }
 	Result<INode> createNode(NodeType type, User owner, FilePermissions perms) override;  //!< Fails: needs a directory
@@ -78,15 +89,14 @@ struct HostFS final : public TreeFilesystem {
 	Result<Solace::Optional<size_type>> readAtOnce(OpenFID fid, size_type offset, Solace::MutableMemoryView dest) override;
 
 private:
-	HostFS(int rootFd, Solace::uint64 device, Solace::uint32 uid) noexcept
-		: _root{rootFd}
-		, _device{device}
-		, _uid{uid}
-	{}
+	struct Watches;
+
+	HostFS(int rootFd, Solace::uint64 device, Solace::uint32 uid) noexcept;
 
 	int				_root;
 	Solace::uint64	_device;  //!< Inode numbers are unique on one device only: nothing on another one is served
 	Solace::uint32	_uid;
+	std::unique_ptr<Watches>	_watches;  //!< Made when the first file is watched
 };
 
 

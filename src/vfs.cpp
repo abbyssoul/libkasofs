@@ -47,6 +47,20 @@ Filesystem::readAtOnce(OpenFID, size_type, MutableMemoryView) {
 }
 
 
+kasofs::Result<void>
+TreeFilesystem::watch(INode const&) {
+	return makeError(SystemErrors::OPNOTSUPP, "watch");
+}
+
+
+void
+TreeFilesystem::unwatch(INode const&) noexcept {}
+
+
+void
+TreeFilesystem::takeChanges(ChangeVisitor const&) {}
+
+
 SharedContent::~SharedContent() = default;
 
 
@@ -127,6 +141,130 @@ Vfs::hold(INode::Id id) noexcept {
 
 	_trees->pin(id);
 	return {*this, id};
+}
+
+
+void
+Vfs::Watch::release() noexcept {
+	if (!_vfs) {
+		return;
+	}
+
+	_vfs->_watches -= 1;
+	_vfs->_trees->unwatch(_id);  // Does nothing for other nodes
+	auto const entry = _vfs->liveEntry(_id);
+	if (entry && entry->watches > 0) {
+		entry->watches -= 1;
+	}
+}
+
+
+kasofs::Result<Vfs::Watch>
+Vfs::watch(INode::Id id) {
+	auto descriptor = -1;
+	if (isInTree(id)) {
+		if (auto watched = _trees->watch(id); !watched) {
+			return watched.moveError();
+		}
+		descriptor = _trees->fsOf(id)->changesDescriptor();
+	} else if (auto const entry = liveEntry(id)) {
+		entry->watches += 1;
+	} else {
+		return makeError(GenericError::BADF, "watch");
+	}
+
+	_watches += 1;
+	return kasofs::Result<Watch>{types::okTag, in_place, *this, id, descriptor};
+}
+
+
+void
+Vfs::takeChanges() {
+	if (_watches == 0) {
+		return;
+	}
+
+	for (auto const& driver : _vfs) {
+		auto* const tree = driver.second->asTree();
+		if (!tree) {
+			continue;
+		}
+
+		tree->takeChanges([&, fsId = driver.first](ChangeKind kind, uint64 fileId, StringView name) {
+			if (kind == ChangeKind::Everything) {
+				tell({kind, INode::Id{0, 0}});
+			} else if (auto const id = _trees->knownFile(fsId, fileId); id && _trees->isWatched(*id)) {
+				tell({kind, *id, name});
+			}
+		});
+	}
+}
+
+
+void
+Vfs::changed(INode::Id id, ChangeKind kind, StringView name) const {
+	if (_watches == 0) {
+		return;
+	}
+
+	if (!isInTree(id)) {
+		auto const entry = liveEntry(id);
+		if (entry && entry->watches > 0) {
+			tell({kind, id, name});
+		}
+		return;
+	}
+
+	auto const* const fs = _trees->fsOf(id);
+	if (!fs) {
+		return;
+	}
+	if (_trees->isWatched(id)) {
+		tell({kind, id, name});
+	}
+
+	// Trees can overlap. The driver of another one does not report this, as it was not made by another process.
+	if (fs->volume() == 0) {
+		return;
+	}
+	auto const fileId = _trees->fileIdOf(id);
+	for (auto const& driver : _vfs) {
+		auto const* const tree = driver.second->asTree();
+		if (!tree || tree == fs || tree->volume() != fs->volume()) {
+			continue;
+		}
+		if (auto const same = _trees->knownFile(driver.first, fileId); same && _trees->isWatched(*same)) {
+			tell({kind, *same, name});
+		}
+	}
+}
+
+
+void
+Vfs::tell(Change const& change) const {
+	for (auto const& observer : _observers) {
+		observer.second(change);
+	}
+}
+
+
+Vfs::ObserverId
+Vfs::addObserver(ChangeObserver observer) {
+	_observers.emplace_back(_nextObserver, mv(observer));
+	return _nextObserver++;
+}
+
+
+void
+Vfs::removeObserver(ObserverId id) {
+	auto const isIt = [id](auto const& observer) { return observer.first == id; };
+	_observers.erase(std::remove_if(_observers.begin(), _observers.end(), isIt), _observers.end());
+}
+
+
+Optional<INode::Id>
+Vfs::watchedIn(INode::Id dir, StringView name) const {
+	return _watches > 0 ? _trees->knownAs(dir, name) : none;
 }
 
 
@@ -217,6 +355,7 @@ Vfs::mount(INode::Id where, StringView name, VfsId fsId) {
 	if (!added) {
 		return added.moveError();
 	}
+	changed(where, ChangeKind::Name, name);
 
 	return maybeRoot;
 }
@@ -249,7 +388,12 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 			return makeError(GenericError::XDEV, "link");
 		}
 
-		return (*maybeTree)->link(*nodeById(from), linkName, *target);
+		auto linked = (*maybeTree)->link(*nodeById(from), linkName, *target);
+		if (linked) {
+			changed(from, ChangeKind::Name, linkName);
+			changed(to, ChangeKind::Attributes);
+		}
+		return linked;
 	}
 
     auto maybeNode = nodeById(from);
@@ -296,6 +440,8 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 		target->parent = from;
 	}
 
+	changed(from, ChangeKind::Name, linkName);
+	changed(to, ChangeKind::Attributes);
 	return Ok();
 }
 
@@ -377,6 +523,8 @@ Vfs::rename(User user, INode::Id dir, StringView from, StringView to, RenameMode
 		removedLink(dir, *replacedId);
 	}
 
+	changed(dir, ChangeKind::Name, from);
+	changed(dir, ChangeKind::Name, to);
 	return Ok();
 }
 
@@ -397,7 +545,17 @@ Vfs::move(User user, INode::Id fromDir, StringView from, INode::Id toDir, String
 		}
 	}
 
-	return _trees->rename(fromDir, from, toDir, to, mode == RenameMode::Replace);
+	auto const replaced = watchedIn(toDir, to);
+	auto renamed = _trees->rename(fromDir, from, toDir, to, mode == RenameMode::Replace);
+	if (renamed) {
+		changed(fromDir, ChangeKind::Name, from);
+		changed(toDir, ChangeKind::Name, to);
+		if (replaced) {
+			changed(*replaced, ChangeKind::Attributes);
+		}
+	}
+
+	return renamed;
 }
 
 
@@ -412,7 +570,15 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 			return nameCheck;
 		}
 
-		return (*maybeTree)->remove(*nodeById(fromDir), name);
+		auto const removed = watchedIn(fromDir, name);
+		auto result = (*maybeTree)->remove(*nodeById(fromDir), name);
+		if (result) {
+			changed(fromDir, ChangeKind::Name, name);
+			if (removed) {
+				changed(*removed, ChangeKind::Attributes);
+			}
+		}
+		return result;
 	}
 
 	auto maybeDirNode = nodeById(fromDir);
@@ -456,6 +622,7 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 		return Ok();
 
 	removedLink(fromDir, *maybeNodeId);
+	changed(fromDir, ChangeKind::Name, name);
 	return Ok();
 }
 
@@ -467,6 +634,7 @@ Vfs::removedLink(INode::Id dir, INode::Id nodeId) noexcept {
 		slot->hasParent = false;
 	}
 
+	changed(nodeId, ChangeKind::Attributes);  // Now, as nobody can be told when the node is gone
 	releaseNode(nodeId);
 }
 
@@ -635,7 +803,9 @@ Vfs::findFsOf(INode const& vnode) const noexcept {
 kasofs::Result<void>
 Vfs::updateNode(INode::Id id, INode inode) {
 	if (!isInTree(id)) {
-		return storeNode(id, mv(inode));
+		auto stored = storeNode(id, mv(inode));
+		changed(id, ChangeKind::Attributes);
+		return stored;
 	}
 
 	auto const maybeNode = liveNode(id);
@@ -643,7 +813,9 @@ Vfs::updateNode(INode::Id id, INode inode) {
 		return makeError(GenericError::BADF, "updateNode");
 	}
 
-	return _trees->fsOf(id)->setAttributes(*maybeNode, inode);
+	auto result = _trees->fsOf(id)->setAttributes(*maybeNode, inode);
+	changed(id, ChangeKind::Attributes);  // If it failed, some can have changed
+	return result;
 }
 
 
@@ -790,7 +962,10 @@ Vfs::createDirectory(INode::Id where, StringView name, User user, FilePermission
 		}
 
 		return (*maybeTree)->createDirectory(*nodeById(where), name, perms)
-				.then([&](INode&& node) { return _trees->add(where, name, mv(node)); })
+				.then([&](INode&& node) {
+					changed(where, ChangeKind::Name, name);
+					return _trees->add(where, name, mv(node));
+				})
 				.then([](Entry const& entry) { return INode::Id{entry.nodeId}; });
 	}
 
@@ -816,6 +991,7 @@ Vfs::createFile(INode::Id where, StringView name, User user, FilePermissions per
 		return maybeFile.moveError();
 	}
 
+	changed(where, ChangeKind::Name, name);
 	auto file = *maybeFile;
 	auto maybeEntry = _trees->add(where, name, mv(file.node));
 	if (!maybeEntry) {
@@ -843,7 +1019,10 @@ Vfs::createSymlink(INode::Id where, StringView name, StringView target, User use
 	}
 
 	return (*maybeTree)->createSymlink(*nodeById(where), name, target)
-			.then([&](INode&& node) { return _trees->add(where, name, mv(node)); })
+			.then([&](INode&& node) {
+				changed(where, ChangeKind::Name, name);
+				return _trees->add(where, name, mv(node));
+			})
 			.then([](Entry const& entry) { return INode::Id{entry.nodeId}; });
 }
 

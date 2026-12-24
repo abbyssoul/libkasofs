@@ -16,6 +16,7 @@
 
 #include "vinode.hpp"
 #include "fs.hpp"
+#include "change.hpp"
 #include "directoryDriver.hpp"
 #include "treeFilesystem.hpp"
 #include "file.hpp"
@@ -133,6 +134,53 @@ struct Vfs {
 		INode::Id	_id{0, 0};
 	};
 
+	/// Keeps a node watched, @see watch. The VFS must outlive it, and must not be moved while there is one.
+	struct Watch {
+		Watch() noexcept = default;
+		~Watch() { release(); }
+
+		Watch(Vfs& vfs, INode::Id id, int descriptor) noexcept
+			: _vfs{&vfs}
+			, _id{id}
+			, _descriptor{descriptor}
+		{}
+
+		Watch(Watch const&) = delete;
+		Watch& operator= (Watch const&) = delete;
+
+		Watch(Watch&& rhs) noexcept
+			: _vfs{Solace::exchange(rhs._vfs, nullptr)}
+			, _id{rhs._id}
+			, _descriptor{rhs._descriptor}
+		{}
+
+		Watch& operator= (Watch&& rhs) noexcept {
+			using std::swap;
+			swap(_vfs, rhs._vfs);
+			swap(_id, rhs._id);
+			swap(_descriptor, rhs._descriptor);
+			return *this;
+		}
+
+		INode::Id nodeId() const noexcept { return _id; }
+
+		/**
+		 * A file descriptor that is readable when it is time to call takeChanges, or -1 if there is no need to: only the VFS
+		 * can change nodes in memory. All nodes of a mounted tree have the same one, which stays valid while the tree is
+		 * mounted.
+		 */
+		int descriptor() const noexcept { return _descriptor; }
+
+	private:
+		void release() noexcept;
+
+		Vfs*		_vfs{nullptr};
+		INode::Id	_id{0, 0};
+		int			_descriptor{-1};
+	};
+
+	using ObserverId = Solace::uint32;
+
 	/// Gets an entry of a directory, its attributes, and the offset of the entry after it. Returns false to stop.
 	using EntryVisitor = std::function<bool(Entry const&, INode const&, Solace::uint64)>;
 
@@ -204,6 +252,37 @@ public:
 	/// Whether the node belongs to a mounted tree.
 	static bool
 	isInTree(INode::Id id) noexcept;
+
+	/////////////////////////////////////////////////////////////
+	/// News about changes
+	/////////////////////////////////////////////////////////////
+
+	/**
+	 * Report changes of a node to the observers from now on: whoever reads the node after this either gets the current
+	 * state or is told of the change. Nodes that are not watched can change without news. What the VFS and its files change
+	 * is reported at once, and what others change in a mounted tree by takeChanges.
+	 * @return It ends the watch when it is destroyed. An error if changes by others would not be noticed.
+	 */
+	Result<Watch>
+	watch(INode::Id id);
+
+	/// Report what others have changed in mounted trees. This does not wait. @see Watch::descriptor
+	void
+	takeChanges();
+
+	/**
+	 * Report a change to the observers, if the node is watched. Only for changes that the VFS does not see: writes to
+	 * SharedContent, after they were made.
+	 */
+	void
+	changed(INode::Id id, ChangeKind kind, Solace::StringView name = {}) const;
+
+	/// Have a function called for each change of a watched node. @return What to remove it with.
+	ObserverId
+	addObserver(ChangeObserver observer);
+
+	void
+	removeObserver(ObserverId id);
 
 	/////////////////////////////////////////////////////////////
 	/// VFS management
@@ -523,6 +602,13 @@ protected:
 	void
 	destroyIfUnused(INode::Id id) noexcept;
 
+	void
+	tell(Change const& change) const;
+
+	/// What a name in a directory of a mounted tree leads to, if anybody could be watching it.
+	Solace::Optional<INode::Id>
+	watchedIn(INode::Id dir, Solace::StringView name) const;
+
 	friend struct EntriesEnumerator;
 	friend struct File;
 
@@ -540,6 +626,7 @@ private:
 		Solace::uint32		gen;  //!< VFS generation of node.
 		INode				inode;
 		Solace::uint32		pins{0};  //!< Users, such as open files, that keep the node alive.
+		Solace::uint32		watches{0};
 		bool				isLive{true};  //!< False once the node was destroyed.
 		bool				hasParent{false};  //!< A directory that is linked into another one, or the root.
 		INode::Id			parent{0, 0};  //!< The directory a directory is linked into.
@@ -570,6 +657,10 @@ private:
 	/// Registered virtual filesystems, apart from the built-in directories
 	VfsId _nextId{DirFs::kTypeId + 1};
 	std::unordered_map<VfsId, std::unique_ptr<Filesystem>> _vfs;
+
+	std::vector<std::pair<ObserverId, ChangeObserver>>	_observers;
+	ObserverId					_nextObserver{0};
+	size_type					_watches{0};  //!< Of all nodes together
 
 	/// Nodes of mounted trees. They are given back to the drivers above, so they have to go first.
 	std::unique_ptr<struct TreeNodes> _trees;

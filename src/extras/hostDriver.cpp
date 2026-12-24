@@ -12,12 +12,15 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>  // memcpy
 #include <limits>
 #include <string>
+#include <unordered_map>
 
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>  // RENAME_NOREPLACE
+#include <sys/fanotify.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -285,6 +288,13 @@ HostFS::make(StringView path) {
 }
 
 
+HostFS::HostFS(int rootFd, uint64 device, uint32 uid) noexcept
+	: _root{rootFd}
+	, _device{device}
+	, _uid{uid}
+{}
+
+
 HostFS::~HostFS() {
 	::close(_root);
 }
@@ -541,6 +551,191 @@ HostFS::space(INode const& node) {
 	space.freeFiles = stats.f_ffree;
 
 	return Ok(mv(space));
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// Changes by others
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The files that are watched, by the handles that the kernel names them with in its events.
+struct HostFS::Watches {
+	explicit Watches(Descriptor&& queue) noexcept
+		: events{queue.release()}
+	{}
+
+	Descriptor								events;
+	std::unordered_map<std::string, uint64>	fileIds{};
+};
+
+
+#if defined(FAN_REPORT_DFID_NAME)
+
+namespace {
+
+constexpr uint64 NameEvents = FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO;
+constexpr uint64 ContentEvents = FAN_MODIFY | FAN_CLOSE_WRITE;  // When it is closed, writes through a mapping are done
+
+uint64
+eventsOf(INode const& node) noexcept {
+	return FAN_ATTRIB | (node.kind == NodeKind::Directory ? NameEvents | FAN_ONDIR : ContentEvents);
+}
+
+/// The bytes of a handle that identify the file.
+std::string
+keyOf(file_handle const& handle) {
+	auto key = std::string{reinterpret_cast<char const*>(&handle.handle_type), sizeof(handle.handle_type)};
+	return key.append(reinterpret_cast<char const*>(handle.f_handle), handle.handle_bytes);
+}
+
+/// The key of a node's file, or an empty one if the file system has no handles.
+std::string
+keyOf(INode const& node) {
+	alignas(file_handle) char space[sizeof(file_handle) + MAX_HANDLE_SZ];
+	auto* const handle = new (space) file_handle;
+	handle->handle_bytes = MAX_HANDLE_SZ;
+	int mountId = 0;
+	return name_to_handle_at(fdOf(node), "", handle, &mountId, AT_EMPTY_PATH) == 0 ? keyOf(*handle) : std::string{};
+}
+
+/// What an event is about: a file, and a directory with a name in it. The kernel sends either or both.
+struct Subject {
+	Subject(char const* start, fanotify_event_metadata const& event) {
+		for (auto at = static_cast<size_t>(event.metadata_len); at + sizeof(fanotify_event_info_fid) <= event.event_len;) {
+			auto const& info = *reinterpret_cast<fanotify_event_info_fid const*>(start + at);
+			auto const& handle = *reinterpret_cast<file_handle const*>(info.handle);
+			if (info.hdr.info_type == FAN_EVENT_INFO_TYPE_FID) {
+				file = keyOf(handle);
+			} else if (info.hdr.info_type == FAN_EVENT_INFO_TYPE_DFID_NAME) {
+				directory = keyOf(handle);
+				name = StringView{reinterpret_cast<char const*>(handle.f_handle + handle.handle_bytes)};
+			}
+			if (info.hdr.len == 0) {
+				break;
+			}
+			at += info.hdr.len;
+		}
+
+		if (file.empty() && name.equals(".")) {  // The directory itself
+			file = directory;
+		}
+	}
+
+	std::string	file{};
+	std::string	directory{};
+	StringView	name{};
+};
+
+}  // anonymous namespace
+
+
+kasofs::Result<void>
+HostFS::watch(INode const& node) {
+	if (!_watches) {
+		auto queue = Descriptor{fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_CLOEXEC |
+											  FAN_REPORT_FID | FAN_REPORT_DFID_NAME, O_RDONLY | O_CLOEXEC)};
+		if (!queue) {
+			return makeErrno("watch: fanotify");
+		}
+		_watches = std::make_unique<Watches>(mv(queue));
+	}
+
+	auto const key = keyOf(node);
+	if (key.empty()) {
+		return makeErrno("watch: file handle");
+	}
+
+	_watches->fileIds.insert_or_assign(key, node.fileId);  // First, as events can come at once
+	if (fanotify_mark(_watches->events.fd, FAN_MARK_ADD, eventsOf(node), AT_FDCWD, PathOf{fdOf(node)}.value) != 0) {
+		auto const reason = errno;
+		_watches->fileIds.erase(key);
+		errno = reason;
+		return makeErrno("watch");
+	}
+
+	return Ok();
+}
+
+
+void
+HostFS::unwatch(INode const& node) noexcept {
+	if (_watches) {
+		_watches->fileIds.erase(keyOf(node));  // Events that wait in the queue are ignored from now on
+		fanotify_mark(_watches->events.fd, FAN_MARK_REMOVE, eventsOf(node), AT_FDCWD, PathOf{fdOf(node)}.value);
+	}
+}
+
+
+void
+HostFS::takeChanges(ChangeVisitor const& visitor) {
+	if (!_watches) {
+		return;
+	}
+
+	auto const report = [&](ChangeKind kind, std::string const& key, StringView name) {
+		auto const known = _watches->fileIds.find(key);
+		if (known != _watches->fileIds.end()) {
+			visitor(kind, known->second, name);
+		}
+	};
+
+	auto const self = getpid();
+	while (true) {
+		alignas(fanotify_event_metadata) char buffer[16 * 1024];
+		auto size = ::read(_watches->events.fd, buffer, sizeof(buffer));
+		if (size < 0 && errno == EINTR) {
+			continue;
+		}
+		if (size <= 0) {
+			if (size < 0 && errno != EAGAIN) {  // Nobody knows what was lost
+				visitor(ChangeKind::Everything, 0, {});
+			}
+			return;
+		}
+
+		fanotify_event_metadata event;
+		for (size_t at = 0; at + sizeof(event) <= static_cast<size_t>(size); at += event.event_len) {
+			std::memcpy(&event, buffer + at, sizeof(event));  // It is aligned to 4 bytes only
+			if ((event.mask & FAN_Q_OVERFLOW) != 0) {
+				visitor(ChangeKind::Everything, 0, {});
+				continue;
+			}
+			if (event.pid == self) {  // The VFS has reported it. For others the kernel says 0, without privileges
+				continue;
+			}
+
+			auto const subject = Subject{buffer + at, event};
+			if ((event.mask & NameEvents) != 0) {
+				report(ChangeKind::Name, subject.directory, subject.name);
+			}
+			if ((event.mask & ContentEvents) != 0) {
+				report(ChangeKind::Content, subject.file, {});
+			} else if ((event.mask & FAN_ATTRIB) != 0) {
+				report(ChangeKind::Attributes, subject.file, {});
+			}
+		}
+	}
+}
+
+#else  // The headers are older than what the kernel needs to have for it
+
+kasofs::Result<void>
+HostFS::watch(INode const&) {
+	return makeError(SystemErrors::OPNOTSUPP, "watch");
+}
+
+void
+HostFS::unwatch(INode const&) noexcept {}
+
+void
+HostFS::takeChanges(ChangeVisitor const&) {}
+
+#endif
+
+
+int
+HostFS::changesDescriptor() const noexcept {
+	return _watches ? _watches->events.fd : -1;
 }
 
 

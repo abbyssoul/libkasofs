@@ -22,8 +22,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>  // system
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -33,9 +35,12 @@
 
 #include <fcntl.h>  // posix_fadvise
 #include <linux/magic.h>  // TMPFS_MAGIC
+#include <poll.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 
@@ -771,4 +776,304 @@ TEST_F(HostFsTest, theVfsCanBeMoved) {
 	put("notes", "text");
 	auto moved = Vfs{mv(*vfs)};
 	EXPECT_TRUE(moved.find(root, "notes").isOk());
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------
+// News about changes
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Keeps what the VFS reports, as text.
+struct HostFsChangesTest : public HostFsTest {
+
+	void SetUp() override {
+		HostFsTest::SetUp();
+		vfs->addObserver([this](Change const& change) {
+			auto const isIt = [&](auto const& name) { return name.first == change.node; };
+			auto const id = std::find_if(names.begin(), names.end(), isIt);
+			news.insert((change.kind == ChangeKind::Everything ? "everything" :
+						 id == names.end() ? "unknown" : id->second) +
+						(change.kind == ChangeKind::Attributes ? " attributes" :
+						 change.kind == ChangeKind::Content ? " content" :
+						 change.kind == ChangeKind::Name ? " name " : "") +
+						std::string{change.name.data(), change.name.size()});
+		});
+	}
+
+	void TearDown() override {
+		watches.clear();
+		HostFsTest::TearDown();
+	}
+
+	/// Not all systems allow it: older kernels, and sandboxes such as those of containers.
+	bool canWatch() {
+		auto const watch = vfs->watch(root);
+		if (!watch) {
+			std::cerr << "fanotify is not usable: " << watch.getError() << '\n';
+		}
+		return watch.isOk();
+	}
+
+	void watch(char const* text, INode::Id id) {
+		auto maybeWatch = vfs->watch(id);
+		ASSERT_TRUE(maybeWatch.isOk()) << maybeWatch.getError();
+		watches.push_back(maybeWatch.moveResult());
+		names.emplace_back(id, text);
+	}
+
+	/// Have another process do something.
+	void others(std::string const& command) const {
+		ASSERT_EQ(0, std::system(("cd '" + disk.string() + "' && " + command).c_str()));
+	}
+
+	/// What was reported since the last call.
+	std::set<std::string> take() {
+		vfs->takeChanges();
+		return Solace::exchange(news, {});
+	}
+
+	using News = std::set<std::string>;
+
+	std::vector<Vfs::Watch>							watches;
+	std::vector<std::pair<INode::Id, std::string>>	names;
+	News											news;
+};
+
+}  // anonymous namespace
+
+
+#define SKIP_WITHOUT_FANOTIFY() if (!canWatch()) GTEST_SKIP() << "no fanotify here"
+
+
+TEST_F(HostFsChangesTest, reportsWhatOthersDoToAFile) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	watch("file", idOf("file"));
+	EXPECT_EQ(News{}, take());
+
+	others("echo two > file");
+	EXPECT_EQ(News{"file content"}, take());
+	EXPECT_EQ(News{}, take());
+
+	others("chmod 600 file");
+	EXPECT_EQ(News{"file attributes"}, take());
+	others("touch -d 2001-01-01 file");
+	EXPECT_EQ(1U, take().size());  // touch opens it to write
+	others("cat file > /dev/null");
+	EXPECT_EQ(News{}, take());
+}
+
+
+TEST_F(HostFsChangesTest, reportsWhatOthersDoToADirectory) {
+	SKIP_WITHOUT_FANOTIFY();
+	fs::create_directory(disk / "dir");
+	watch("root", root);
+	watch("dir", idOf("dir"));
+
+	others("echo one > dir/new");
+	EXPECT_EQ(News{"dir name new"}, take());
+	others("mkdir sub");
+	EXPECT_EQ(News{"root name sub"}, take());
+	others("mv dir/new moved");
+	EXPECT_EQ((News{"dir name new", "root name moved"}), take());
+	others("echo two > moved");  // Not watched, and that of a directory says nothing about the content of files
+	EXPECT_EQ(News{}, take());
+	others("rm moved && rmdir sub");
+	EXPECT_EQ((News{"root name moved", "root name sub"}), take());
+	others("chmod 700 dir");
+	EXPECT_EQ(News{"dir attributes"}, take());
+}
+
+
+TEST_F(HostFsChangesTest, aFileIsWatchedUnderAllItsNames) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	others("mkdir dir");
+	watch("file", idOf("file"));
+
+	others("ln file dir/other");
+	EXPECT_EQ(News{"file attributes"}, take());
+	others("echo two > dir/other");
+	EXPECT_EQ(News{"file content"}, take());
+	others("echo new > dir/new && mv dir/new file");  // The name leads to another file, and this one lost a link
+	EXPECT_EQ(News{"file attributes"}, take());
+	others("echo three > file");
+	EXPECT_EQ(News{}, take());
+}
+
+
+TEST_F(HostFsChangesTest, reportsOwnChangesOnceAndAtOnce) {
+	SKIP_WITHOUT_FANOTIFY();
+	watch("root", root);
+	auto maybeFile = vfs->createFile(root, "file", me, FilePermissions{0644}, ReadWrite);
+	ASSERT_TRUE(maybeFile.isOk());
+	auto const id = (*maybeFile).nodeId();
+	EXPECT_EQ(News{"root name file"}, Solace::exchange(news, {}));
+	watch("file", id);
+
+	ASSERT_TRUE(write(*maybeFile, "data").isOk());
+	EXPECT_EQ(News{"file content"}, Solace::exchange(news, {}));
+	ASSERT_TRUE((*maybeFile).truncate(1).isOk());
+	EXPECT_EQ(News{"file content"}, Solace::exchange(news, {}));
+
+	auto node = *vfs->nodeById(id);
+	node.permissions = FilePermissions{0600};
+	ASSERT_TRUE(vfs->updateNode(id, node).isOk());
+	EXPECT_EQ(News{"file attributes"}, Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs->link(me, "second", root, id).isOk());
+	EXPECT_EQ((News{"file attributes", "root name second"}), Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs->createDirectory(root, "dir", me).isOk());
+	EXPECT_EQ(News{"root name dir"}, Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs->createSymlink(root, "symlink", "file", me).isOk());
+	EXPECT_EQ(News{"root name symlink"}, Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs->rename(me, root, "symlink", "second", Vfs::RenameMode::Replace).isOk());
+	EXPECT_EQ((News{"file attributes", "root name second", "root name symlink"}), Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs->unlink(me, root, "file").isOk());
+	EXPECT_EQ((News{"file attributes", "root name file"}), Solace::exchange(news, {}));
+
+	EXPECT_EQ(News{}, take());  // The kernel has reported all of it too
+}
+
+
+TEST_F(HostFsChangesTest, tellsOwnChangesFromThoseOfOthers) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	watch("file", idOf("file"));
+	auto maybeFile = vfs->open(me, idOf("file"), ReadWrite);
+	ASSERT_TRUE(maybeFile.isOk());
+
+	auto const shared = (*maybeFile).share(ReadWrite);  // The VFS does not see what is written to this
+	ASSERT_TRUE(shared.isOk());
+	std::thread{[&] { ASSERT_TRUE((*shared)->write(0, wrapMemory("two", 3)).isOk()); }}.join();
+	EXPECT_EQ(News{}, take());
+	vfs->changed(idOf("file"), ChangeKind::Content);
+	EXPECT_EQ(News{"file content"}, take());
+
+	ASSERT_TRUE((*shared)->write(0, wrapMemory("two", 3)).isOk());
+	others("echo three > file");
+	ASSERT_TRUE((*shared)->write(0, wrapMemory("two", 3)).isOk());
+	EXPECT_EQ(News{"file content"}, take());
+}
+
+
+TEST_F(HostFsChangesTest, treesThatOverlapTellEachOther) {
+	SKIP_WITHOUT_FANOTIFY();
+	fs::create_directory(disk / "dir");
+	put("dir/file", "one");
+	auto maybeDriver = HostFS::make(view((disk / "dir").string()));
+	ASSERT_TRUE(maybeDriver.isOk());
+	auto const inner = vfs->mount(vfs->rootId(), "inner", *vfs->registerFilesystem(maybeDriver.moveResult()));
+	ASSERT_TRUE(inner.isOk());
+	watch("inner", *inner);
+	watch("inner file", idOf("file", *inner));
+
+	auto maybeFile = vfs->open(me, idOf("file", idOf("dir")), ReadWrite);
+	ASSERT_TRUE(maybeFile.isOk());
+	ASSERT_TRUE(write(*maybeFile, "two").isOk());
+	EXPECT_EQ(News{"inner file content"}, take());
+	ASSERT_TRUE(vfs->unlink(me, idOf("dir"), "file").isOk());
+	EXPECT_EQ(1U, take().count("inner name file"));
+}
+
+
+TEST_F(HostFsChangesTest, aWatchEnds) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	watch("file", idOf("file"));
+	watch("file", idOf("file"));
+
+	watches.pop_back();  // Somebody else still watches
+	others("echo two > file");
+	EXPECT_EQ(News{"file content"}, take());
+
+	others("echo three > file");
+	watches.clear();
+	EXPECT_EQ(News{}, take());
+	others("echo four > file");
+	EXPECT_EQ(News{}, take());
+
+	watch("file", idOf("file"));
+	others("echo five > file");
+	EXPECT_EQ(News{"file content"}, take());
+}
+
+
+TEST_F(HostFsChangesTest, theDescriptorIsReadableWhenThereIsNews) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	watch("file", idOf("file"));
+	auto const isReadable = [this] {
+		auto waiting = pollfd{watches.front().descriptor(), POLLIN, 0};
+		return poll(&waiting, 1, 0) == 1;
+	};
+
+	EXPECT_FALSE(isReadable());
+	others("echo two > file");
+	EXPECT_TRUE(isReadable());
+	take();
+	EXPECT_FALSE(isReadable());
+}
+
+
+TEST_F(HostFsChangesTest, tellsThatChangesWereLost) {
+	SKIP_WITHOUT_FANOTIFY();
+	watch("root", root);
+	auto limit = size_t{0};
+	std::ifstream{"/proc/sys/fs/fanotify/max_queued_events"} >> limit;
+	if (limit == 0 || limit > 20'000) {
+		GTEST_SKIP() << "the queue is too long to fill";
+	}
+
+	others("seq " + std::to_string(limit + 10) + " | xargs touch");
+	EXPECT_EQ(1U, take().count("everything"));
+	others("touch 1 && rm 1");
+	EXPECT_EQ(News{"root name 1"}, take());
+}
+
+
+TEST_F(HostFsChangesTest, symbolicLinksCanBeWatched) {
+	SKIP_WITHOUT_FANOTIFY();
+	others("echo one > file && ln -s file link");
+	watch("link", idOf("link"));
+
+	others("echo two > link");  // This writes to the file
+	EXPECT_EQ(News{}, take());
+	others("touch -h link");
+	EXPECT_EQ(News{"link attributes"}, take());
+}
+
+
+TEST_F(HostFsChangesTest, filesThatCanNotBeReadAreNotWatched) {
+	SKIP_WITHOUT_FANOTIFY();
+	if (geteuid() == 0) {
+		GTEST_SKIP() << "root can read everything";
+	}
+	others("echo one > file && chmod 200 file");
+
+	EXPECT_TRUE(vfs->watch(idOf("file")).isError());
+	EXPECT_TRUE(vfs->watch(INode::Id{0x80000000, 77}).isError());
+}
+
+
+TEST_F(HostFsChangesTest, writesThroughAMappingAreReportedWhenItEnds) {
+	SKIP_WITHOUT_FANOTIFY();
+	put("file", "one");
+	watch("file", idOf("file"));
+	auto const child = fork();
+	if (child == 0) {
+		auto const fd = ::open((disk / "file").c_str(), O_RDWR);
+		auto* const mapped = static_cast<char*>(mmap(nullptr, 3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+		::close(fd);
+		mapped[0] = 'O';
+		munmap(mapped, 3);
+		_exit(0);
+	}
+	auto status = -1;
+	waitpid(child, &status, 0);
+
+	ASSERT_EQ(0, status);
+	EXPECT_EQ("One", get("file"));
+	EXPECT_EQ(News{"file content"}, take());
 }

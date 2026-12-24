@@ -14,6 +14,7 @@
 #ifndef KASOFS_TREEFILESYSTEM_HPP
 #define KASOFS_TREEFILESYSTEM_HPP
 
+#include "change.hpp"
 #include "fs.hpp"
 
 #include <functional>
@@ -101,6 +102,31 @@ struct TreeFilesystem : public Filesystem {
 	virtual auto readDirectory(INode const& dir, Solace::uint64 offset, EntryVisitor const& visitor) -> Result<void> = 0;
 
 	virtual auto space(INode const& node) -> Result<Space> = 0;
+
+	/// Gets a change of a watched file: its kind, INode::fileId of the file, and for a directory the name that changed.
+	using ChangeVisitor = std::function<void(ChangeKind, Solace::uint64, Solace::StringView)>;
+
+	/**
+	 * Begin to notice when others change a file: its attributes, and its content or names. Changes that were made with
+	 * this driver are not reported, as the VFS knows them. Without support, or for a file that can not be watched, it is
+	 * an error, and the file is as usable as before.
+	 */
+	virtual auto watch(INode const& node) -> Result<void>;
+
+	/// Stop to notice. Changes from before can still be reported.
+	virtual void unwatch(INode const& node) noexcept;
+
+	/// Report the changes since the last call. This does not wait.
+	virtual void takeChanges(ChangeVisitor const& visitor);
+
+	/// A file descriptor that is readable while there are changes to take. None, that is -1, before a file is watched.
+	virtual int changesDescriptor() const noexcept { return -1; }
+
+	/**
+	 * What the files are on, such as a disk. Two drivers with the same one, which is not 0, can both have a file, and then
+	 * use the same INode::fileId for it.
+	 */
+	virtual Solace::uint64 volume() const noexcept { return 0; }
 };
 
 

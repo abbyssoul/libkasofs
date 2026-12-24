@@ -1349,3 +1349,56 @@ TEST(TestVfs, numberOfNodesIsLimited) {
 	EXPECT_TRUE(make("d").isOk());
 	EXPECT_TRUE(isFull());
 }
+
+TEST(TestVfs, observersAreToldOfWatchedNodesInMemory) {
+	auto const owner = User{0, 0};
+	auto vfs = Vfs{owner, FilePermissions{0777}};
+	auto const maybeRamFs = vfs.registerFilesystem<RamFS>(16U);
+	ASSERT_TRUE(maybeRamFs.isOk());
+	auto const root = vfs.rootId();
+	auto news = std::vector<std::pair<INode::Id, ChangeKind>>{};
+	auto const observer = vfs.addObserver([&news](Change const& change) { news.emplace_back(change.node, change.kind); });
+	using News = decltype(news);
+
+	auto maybeId = vfs.mknode(root, "a", *maybeRamFs, RamFS::kNodeType, owner);
+	ASSERT_TRUE(maybeId.isOk());
+	auto const id = *maybeId;
+	EXPECT_TRUE(news.empty());  // Nobody watches
+
+	auto maybeRootWatch = vfs.watch(root);
+	auto maybeWatch = vfs.watch(id);
+	ASSERT_TRUE(maybeRootWatch.isOk());
+	ASSERT_TRUE(maybeWatch.isOk());
+	EXPECT_EQ(-1, (*maybeWatch).descriptor());
+	EXPECT_EQ(id, (*maybeWatch).nodeId());
+
+	{
+		auto maybeFile = vfs.open(owner, id, Permissions::WRITE);
+		ASSERT_TRUE(maybeFile.isOk());
+		ASSERT_TRUE((*maybeFile).write(wrapMemory("data", 4)).isOk());
+	}
+	EXPECT_EQ((News{{id, ChangeKind::Content}}), Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs.link(owner, "b", root, id).isOk());
+	EXPECT_EQ((News{{root, ChangeKind::Name}, {id, ChangeKind::Attributes}}), Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs.rename(owner, root, "b", "c").isOk());
+	EXPECT_EQ((News{{root, ChangeKind::Name}, {root, ChangeKind::Name}}), Solace::exchange(news, {}));
+	ASSERT_TRUE(vfs.unlink(owner, root, "c").isOk());
+	EXPECT_EQ((News{{id, ChangeKind::Attributes}, {root, ChangeKind::Name}}), Solace::exchange(news, {}));
+
+	// It does not keep the node, and does not mean the node that gets its slot
+	ASSERT_TRUE(vfs.unlink(owner, root, "a").isOk());
+	EXPECT_EQ((News{{id, ChangeKind::Attributes}, {root, ChangeKind::Name}}), Solace::exchange(news, {}));
+	EXPECT_TRUE(vfs.watch(id).isError());
+	*maybeRootWatch = Vfs::Watch{};
+	auto maybeOther = vfs.mknode(root, "d", *maybeRamFs, RamFS::kNodeType, owner);
+	ASSERT_TRUE(maybeOther.isOk());
+	EXPECT_EQ(id.index, (*maybeOther).index);
+	ASSERT_TRUE(vfs.updateNode(*maybeOther, *vfs.nodeById(*maybeOther)).isOk());
+	EXPECT_TRUE(news.empty());
+
+	auto maybeLast = vfs.watch(*maybeOther);
+	ASSERT_TRUE(maybeLast.isOk());
+	vfs.removeObserver(observer);
+	ASSERT_TRUE(vfs.updateNode(*maybeOther, *vfs.nodeById(*maybeOther)).isOk());
+	EXPECT_TRUE(news.empty());
+}

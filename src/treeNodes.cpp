@@ -335,6 +335,72 @@ TreeNodes::dropParent(INode::Id id) {
 }
 
 
+Optional<INode::Id>
+TreeNodes::knownAs(INode::Id dir, StringView name) const {
+	auto const* const dirSlot = slotOf(dir);
+	if (!dirSlot) {
+		return none;
+	}
+
+	auto maybeNode = dirSlot->fs->lookup(dirSlot->inode, name);
+	if (!maybeNode) {
+		return none;
+	}
+
+	auto node = *maybeNode;
+	dirSlot->fs->destroyNode(node);
+	return knownFile(dirSlot->inode.fsTypeId, node.fileId);
+}
+
+
+Optional<INode::Id>
+TreeNodes::knownFile(VfsId fsId, uint64 fileId) const noexcept {
+	auto const known = _byFile.find(FileKey{fsId, fileId});
+	return known != _byFile.end() ? Optional<INode::Id>{known->second} : none;
+}
+
+
+kasofs::Result<void>
+TreeNodes::watch(INode::Id id) {
+	auto* const slot = slotOf(id);
+	if (!slot) {
+		return makeError(GenericError::BADF, "watch");
+	}
+
+	if (slot->watches == 0) {
+		if (auto watched = slot->fs->watch(slot->inode); !watched) {
+			return watched;
+		}
+	}
+
+	slot->watches += 1;
+	pin(id);
+	return Ok();
+}
+
+
+void
+TreeNodes::unwatch(INode::Id id) noexcept {
+	auto* const slot = slotOf(id);
+	if (!slot || slot->watches == 0) {
+		return;
+	}
+
+	slot->watches -= 1;
+	if (slot->watches == 0) {
+		slot->fs->unwatch(slot->inode);
+	}
+	unpin(id);
+}
+
+
+bool
+TreeNodes::isWatched(INode::Id id) const noexcept {
+	auto const* const slot = slotOf(id);
+	return slot && slot->watches > 0;
+}
+
+
 void
 TreeNodes::pin(INode::Id id) noexcept {
 	if (auto* const slot = slotOf(id)) {

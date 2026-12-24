@@ -58,6 +58,32 @@ table of the nodes in use, `TreeNodes`:
 Files can be moved between directories of one tree with `Vfs::move`. Between trees, and between directories in memory,
 that is `EXDEV`.
 
+### News about changes
+
+Somebody who remembers what a VFS said, such as a server whose clients do, can be told when it is not true any more:
+
+- **`Vfs::watch`** begins it for one node, and **observers** are called for each change of a watched node. Watch first
+  and read then: a change is in what was read, or is told.
+- **What the VFS and its files change** is reported during the operation, also for nodes in memory. `SharedContent` is
+  the exception, as it does not know the VFS: its user calls `Vfs::changed` after a write.
+- **What others change** in a mounted tree is reported by `Vfs::takeChanges`. `Watch::descriptor` is readable when it is
+  time to call that.
+- **"Everything"** means that changes were lost, as there were too many. Forget all.
+
+A change says what to forget: attributes, content, or one name in a directory. It does not say what is new, and a change
+that was undone, or that changed nothing, is reported too. If a node can not be watched, `watch` fails, and nothing may
+be remembered without asking.
+
+`HostFS` uses `fanotify`, which needs Linux 5.13 or newer, no privileges, and a file that the user can read:
+
+- **Own changes are told from others** by the process, which `inotify` could not do. So changes that the program makes
+  without its VFS are not reported at all. Two trees with the same files in one VFS do tell each other.
+- **Each file is watched itself.** With its directory alone, a write through a name in another directory would be
+  missed.
+- **Writes through a mapping** (`mmap`) are reported when it ends, not before.
+- **Sandboxes can forbid it:** systemd's `SystemCallFilter=@system-service` does, unless `fanotify_init` and
+  `fanotify_mark` are allowed too.
+
 ### HostFS
 
 Each node is an `O_PATH` descriptor, which stands for the file itself and not for its name. All operations start from
