@@ -227,3 +227,54 @@ TEST_F(RamFsTest, removedFileGivesItsSpaceBack) {
 	ASSERT_TRUE(maybeNew.isOk());
 	EXPECT_TRUE(write(*maybeNew, "4567").isOk());
 }
+
+
+TEST_F(RamFsTest, filesLargerThanABlockAreWhole) {
+	mount(RamFS::size_type{1024 * 1024});
+	auto maybeFile = open("large");
+	ASSERT_TRUE(maybeFile.isOk());
+	auto& file = *maybeFile;
+
+	// Compare with the same done to a string: at all kinds of offsets, over the ends of blocks, with gaps and truncation
+	auto expected = std::string{};
+	auto const put = [&](size_t offset, size_t size, char fill) {
+		auto const data = std::string(size, fill);
+		ASSERT_TRUE(file.seekWrite(offset, Seek::FromStart).isOk());
+		auto const written = write(file, data);
+		ASSERT_TRUE(written.isOk());
+		EXPECT_EQ(size, *written);
+		expected.resize(std::max(expected.size(), offset + size), '\0');
+		expected.replace(offset, size, data);
+		EXPECT_EQ(expected.size(), *file.size());
+		EXPECT_TRUE(expected == content(file)) << offset << " " << size;
+	};
+	auto const cut = [&](size_t size) {
+		ASSERT_TRUE(file.truncate(size).isOk());
+		expected.resize(size, '\0');
+		EXPECT_TRUE(expected == content(file)) << size;
+	};
+
+	constexpr size_t Block = 64 * 1024;
+	put(0, 100, 'a');
+	put(50, 100, 'b');
+	put(1000, 10, 'c');
+	put(Block - 5, 10, 'd');
+	put(3 * Block + 7, 2 * Block, 'e');  // Two blocks are not stored
+	put(Block + 100, 2 * Block, 'f');
+	cut(4 * Block);
+	cut(3 * Block + 10);
+	cut(5 * Block + 1);  // What was cut off does not come back
+	put(4 * Block, Block, 'g');
+	cut(Block + 1);
+	cut(0);
+	put(Block, 1, 'h');
+
+	// Parts of it
+	auto part = std::string(20, '?');
+	ASSERT_TRUE(file.seekRead(Block - 10, Seek::FromStart).isOk());
+	auto const count = file.read(wrapMemory(part.data(), part.size()));
+	ASSERT_TRUE(count.isOk());
+	EXPECT_EQ(11U, *count);
+	EXPECT_EQ(std::string(10, '\0') + "h", part.substr(0, 11));
+	EXPECT_EQ('?', part[11]);
+}

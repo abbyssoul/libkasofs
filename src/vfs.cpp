@@ -61,6 +61,17 @@ void
 TreeFilesystem::takeChanges(ChangeVisitor const&) {}
 
 
+kasofs::Result<INode>
+TreeFilesystem::describe(INode const& dir, StringView name) {
+	auto maybeNode = lookup(dir, name);
+	if (maybeNode) {
+		destroyNode(*maybeNode);
+	}
+
+	return maybeNode;
+}
+
+
 SharedContent::~SharedContent() = default;
 
 
@@ -283,7 +294,7 @@ Vfs::userCan(User user, INode const& node, Permissions op) const noexcept {
 }
 
 
-kasofs::Result<TreeFilesystem*>
+kasofs::Result<Vfs::TreeDirectory>
 Vfs::treeOf(User user, INode::Id dir, Permissions op, StringLiteral tag) const {
 	auto const maybeNode = nodeById(dir);
 	if (!maybeNode) {
@@ -296,7 +307,7 @@ Vfs::treeOf(User user, INode::Id dir, Permissions op, StringLiteral tag) const {
 		return makeError(GenericError::PERM, tag);
 	}
 
-	return Ok(_trees->fsOf(dir));
+	return Ok(TreeDirectory{_trees->fsOf(dir), *maybeNode});
 }
 
 
@@ -384,11 +395,11 @@ Vfs::link(User user, StringView linkName, INode::Id from, INode::Id to) {
 		if (isDirectory(*target)) {
 			return makeError(GenericError::PERM, "link: directory");
 		}
-		if (*maybeTree != _trees->fsOf(to)) {
+		if ((*maybeTree).fs != _trees->fsOf(to)) {
 			return makeError(GenericError::XDEV, "link");
 		}
 
-		auto linked = (*maybeTree)->link(*nodeById(from), linkName, *target);
+		auto linked = (*maybeTree).fs->link((*maybeTree).node, linkName, *target);
 		if (linked) {
 			changed(from, ChangeKind::Name, linkName);
 			changed(to, ChangeKind::Attributes);
@@ -571,7 +582,7 @@ Vfs::unlink(User user, INode::Id fromDir, StringView name) {
 		}
 
 		auto const removed = watchedIn(fromDir, name);
-		auto result = (*maybeTree)->remove(*nodeById(fromDir), name);
+		auto result = (*maybeTree).fs->remove((*maybeTree).node, name);
 		if (result) {
 			changed(fromDir, ChangeKind::Name, name);
 			if (removed) {
@@ -645,7 +656,8 @@ Vfs::find(INode::Id dirNodeId, StringView name) const {
 		if (auto nameCheck = checkLinkName(name, "find"); !nameCheck) {
 			return nameCheck.moveError();
 		}
-		return _trees->find(dirNodeId, name);
+		return _trees->find(dirNodeId, name)
+				.then([](TreeNodes::Found const& found) { return Entry{found.entry}; });
 	}
 
 	auto maybeEntry = lookup(dirNodeId, name);
@@ -657,21 +669,30 @@ Vfs::find(INode::Id dirNodeId, StringView name) const {
 }
 
 
-kasofs::Result<Entry>
+kasofs::Result<Vfs::Found>
 Vfs::step(INode::Id dir, StringView name) const {
 	if (kThisDir.equals(name)) {
-		return kasofs::Result<Entry>{types::okTag, Entry{kThisDir, dir}};
-	}
-	if (!kParentDir.equals(name)) {
-		return find(dir, name);
+		return kasofs::Result<Found>{types::okTag, Found{Entry{kThisDir, dir}, nodeById(dir)}};
 	}
 
-	auto const maybeParent = parentOf(dir);
-	if (!maybeParent) {
-		return makeError(GenericError::NOENT, "walk");
+	if (kParentDir.equals(name)) {
+		auto const maybeParent = parentOf(dir);
+		if (!maybeParent) {
+			return makeError(GenericError::NOENT, "walk");
+		}
+		return kasofs::Result<Found>{types::okTag, Found{Entry{kParentDir, *maybeParent}, nodeById(*maybeParent)}};
 	}
 
-	return kasofs::Result<Entry>{types::okTag, Entry{kParentDir, *maybeParent}};
+	if (isInTree(dir)) {  // The driver has just looked at the file: do not ask it again
+		if (auto nameCheck = checkLinkName(name, "find"); !nameCheck) {
+			return nameCheck.moveError();
+		}
+		return _trees->find(dir, name)
+				.then([](TreeNodes::Found const& found) { return Found{found.entry, found.node}; });
+	}
+
+	return find(dir, name)
+			.then([this](Entry const& entry) { return Found{entry, nodeById(entry.nodeId)}; });
 }
 
 
@@ -769,6 +790,12 @@ Vfs::liveNode(INode::Id id) const noexcept {
 	}
 
 	return entry->inode;
+}
+
+
+Optional<INode>
+Vfs::usedNode(INode::Id id) const noexcept {
+	return isInTree(id) ? _trees->nodeOf(id) : liveNode(id);
 }
 
 
@@ -899,17 +926,18 @@ Vfs::enumerateDirectory(User user, INode::Id dirNodeId) {
 
 
 kasofs::Result<void>
-Vfs::readDirectory(User user, INode::Id dirId, uint64 offset, EntryVisitor const& visitor) {
+Vfs::readDirectory(User user, INode::Id dirId, uint64 offset, EntryVisitor const& visitor, EntryDetail detail) {
 	if (isInTree(dirId)) {
 		auto maybeTree = treeOf(user, dirId, Permissions::READ, "readDirectory");
 		if (!maybeTree) {
 			return maybeTree.moveError();
 		}
 
-		auto const dir = *nodeById(dirId);
-		return (*maybeTree)->readDirectory(dir, offset, [&](StringView name, INode const& node, uint64 next) {
+		auto const& [fs, dir] = *maybeTree;
+		return fs->readDirectory(dir, offset, detail, [&, fsId = dir.fsTypeId](StringView name, INode const& node,
+																			   uint64 next) {
 			auto described = node;
-			described.fsTypeId = dir.fsTypeId;
+			described.fsTypeId = fsId;
 			return visitor(Entry{name, INode::Id{TreeNodes::FirstIndex, 0xFFFFFFFF}}, described, next);
 		});
 	}
@@ -961,7 +989,7 @@ Vfs::createDirectory(INode::Id where, StringView name, User user, FilePermission
 			return nameCheck.moveError();
 		}
 
-		return (*maybeTree)->createDirectory(*nodeById(where), name, perms)
+		return (*maybeTree).fs->createDirectory((*maybeTree).node, name, perms)
 				.then([&](INode&& node) {
 					changed(where, ChangeKind::Name, name);
 					return _trees->add(where, name, mv(node));
@@ -986,7 +1014,7 @@ Vfs::createFile(INode::Id where, StringView name, User user, FilePermissions per
 		return nameCheck.moveError();
 	}
 
-	auto maybeFile = (*maybeTree)->createFile(*nodeById(where), name, perms, op);
+	auto maybeFile = (*maybeTree).fs->createFile((*maybeTree).node, name, perms, op);
 	if (!maybeFile) {
 		return maybeFile.moveError();
 	}
@@ -995,7 +1023,7 @@ Vfs::createFile(INode::Id where, StringView name, User user, FilePermissions per
 	auto file = *maybeFile;
 	auto maybeEntry = _trees->add(where, name, mv(file.node));
 	if (!maybeEntry) {
-		(*maybeTree)->close(file.fid, file.node);
+		(*maybeTree).fs->close(file.fid, file.node);
 		return maybeEntry.moveError();
 	}
 
@@ -1018,7 +1046,7 @@ Vfs::createSymlink(INode::Id where, StringView name, StringView target, User use
 		return nameCheck.moveError();
 	}
 
-	return (*maybeTree)->createSymlink(*nodeById(where), name, target)
+	return (*maybeTree).fs->createSymlink((*maybeTree).node, name, target)
 			.then([&](INode&& node) {
 				changed(where, ChangeKind::Name, name);
 				return _trees->add(where, name, mv(node));

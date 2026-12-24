@@ -13,7 +13,6 @@
 #include "kasofs/directoryDriver.hpp"
 #include "kasofs/treeFilesystem.hpp"
 
-#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,8 +56,18 @@ struct TreeNodes {
 	Solace::Optional<INode>
 	stat(INode::Id id) const noexcept;
 
-	Result<Entry>
+	/// An entry with the current attributes of its node.
+	struct Found {
+		Entry	entry;
+		INode	node;
+	};
+
+	Result<Found>
 	find(INode::Id dir, Solace::StringView name);
+
+	/// The node as its driver made it, so its attributes can be old. This does not ask the driver.
+	Solace::Optional<INode>
+	nodeOf(INode::Id id) const noexcept;
 
 	/// Take over a node that its driver has just made for a name in a directory.
 	Result<Entry>
@@ -99,7 +108,7 @@ struct TreeNodes {
 	Solace::uint64 fileIdOf(INode::Id id) const noexcept { return slotOf(id)->inode.fileId; }
 
 	void pin(INode::Id id) noexcept;
-	void unpin(INode::Id id);
+	void unpin(INode::Id id) noexcept;
 
 	/// Driver of the node. The node must exist.
 	TreeFilesystem* fsOf(INode::Id id) const noexcept;
@@ -119,7 +128,9 @@ private:
 		bool				hasParent{false};  //!< Directories only
 		INode::Id			parent{0, 0};  //!< It is pinned, if it is a tree node
 		std::vector<LinkId>	links{};
-		Solace::uint64		idleSince{0};
+		bool				isIdle{false};  //!< It is in the list of those that nothing uses
+		Solace::uint32		previousIdle{NoSlot};  //!< Index of the slot that was used before this one
+		Solace::uint32		nextIdle{NoSlot};
 		Solace::uint32		nextFree{NoSlot};
 	};
 
@@ -157,14 +168,18 @@ private:
 	setParent(INode::Id id, INode::Id parent);
 
 	void
-	dropParent(INode::Id id);
+	dropParent(INode::Id id) noexcept;
 
-	/// Note that a node was used. If nothing pins it, it is destroyed after MaxIdle others.
+	/// Note that a node was used. If nothing pins it, it is destroyed once MaxIdle others were used after it.
 	void
-	touch(INode::Id id);
+	touch(INode::Id id) noexcept;
+
+	/// Take a slot out of the list of those that nothing uses, if it is there.
+	void
+	removeIdle(Slot& slot) noexcept;
 
 	void
-	destroy(INode::Id id);
+	destroy(INode::Id id) noexcept;
 
 	static Entry
 	toEntry(LinkId id, Link const& link) noexcept {
@@ -178,8 +193,9 @@ private:
 	std::unordered_map<FileKey, INode::Id, HashFileKey>		_byFile;
 	std::unordered_map<LinkId, Link>						_links;
 	LinkId													_nextLinkId{NoLink + 1};
-	std::deque<std::pair<INode::Id, Solace::uint64>>		_idle;  //!< Oldest first. Those used since are skipped
-	Solace::uint64											_clock{0};
+	Solace::uint32											_oldestIdle{NoSlot};
+	Solace::uint32											_newestIdle{NoSlot};
+	size_t													_idleCount{0};
 	bool													_isEvicting{false};
 };
 

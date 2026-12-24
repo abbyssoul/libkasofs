@@ -20,8 +20,8 @@ using namespace Solace;
 namespace kasofs {  // to make sure ADL works
 
 inline
-bool operator== (std::string const& s, StringView sview) noexcept {
-	return sview.equals(StringView(s.data(), s.size()));
+std::string_view as_std_view(StringView view) noexcept {
+	return {view.data(), view.size()};
 }
 
 inline
@@ -147,8 +147,7 @@ DirFs::removeEntry(INode& dirNode, StringView name) {
 
 	Optional<INode::Id> removedId;
 	auto& entries = it->second;
-	auto tmp = std::string{name.data(), name.size()};
-	auto entry = entries.find(tmp);
+	auto const entry = entries.find(as_std_view(name));
 	if (entry != entries.end()) {
 		removedId = entry->second.nodeId;
 		entries.erase(entry);
@@ -170,7 +169,7 @@ DirFs::renameEntry(INode& dirNode, StringView from, StringView to) {
 
 	auto& entries = it->second;
 	auto newName = std::string{to.data(), to.size()};  // Allocates: nothing has changed yet
-	auto const source = entries.find(std::string{from.data(), from.size()});
+	auto const source = entries.find(as_std_view(from));
 	if (source == entries.end())
 		return makeError(GenericError::NOENT, "DirFs::renameEntry");
 
@@ -229,7 +228,19 @@ DirFs::findLink(INode const& dirNode, LinkId linkId) const noexcept {
 
 Optional<Entry>
 DirFs::lookup(INode const& dirNode, StringView name) const noexcept {
-	return findIf(dirNode, [name](Entries::value_type const& e) { return e.first == name; });
+	if (!isDirectoryNode(dirNode)) {
+		return none;
+	}
+
+	auto const it = _adjacencyList.find(dirNode.vfsData);
+	if (it == _adjacencyList.end()) {
+		return none;
+	}
+
+	auto const entry = it->second.find(as_std_view(name));
+	return (entry == it->second.end())
+			? none
+			: Optional<Entry>{in_place, as_string_view(entry->first), entry->second.nodeId, entry->second.id};
 }
 
 

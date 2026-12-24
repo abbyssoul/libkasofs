@@ -22,6 +22,13 @@
 
 namespace kasofs {
 
+/// What is asked about the entries of a directory.
+enum class EntryDetail : Solace::byte {
+	Kind,  //!< INode::kind and INode::fileId only: other attributes mean nothing
+	Attributes,  //!< All, as for a node
+};
+
+
 /**
  * A driver that keeps a whole tree: directories as well as files, such as those on a disk. @see Vfs::mount
  *
@@ -30,6 +37,8 @@ namespace kasofs {
  * back by destroyNode. The driver keeps that very file accessible until then, even if it is renamed or removed.
  *
  * The names it is given were checked: they are one path element, and not "." or "..".
+ *
+ * The nodes it is given tell which file is meant. Their other attributes can be as old as the node.
  */
 struct TreeFilesystem : public Filesystem {
 
@@ -69,6 +78,13 @@ struct TreeFilesystem : public Filesystem {
 
 	virtual auto lookup(INode const& dir, Solace::StringView name) -> Result<INode> = 0;
 
+	/**
+	 * Current attributes of the file with a name in a directory, INode::fileId included. The node is a description only:
+	 * it is not given back, and no operation accepts it. The VFS asks this first, and looks up only files that it has no
+	 * node for. By default this looks up too, and drivers can do better.
+	 */
+	virtual auto describe(INode const& dir, Solace::StringView name) -> Result<INode>;
+
 	/// Make a file and open it. What its permissions allow does not matter for this first time, as in open(2).
 	virtual auto createFile(INode const& dir, Solace::StringView name, FilePermissions perms, Permissions op)
 		-> Result<NewFile> = 0;
@@ -98,8 +114,10 @@ struct TreeFilesystem : public Filesystem {
 	 * Go through the entries of a directory. "." and ".." are not among them.
 	 * @param offset 0 for the first entry, or an offset that the visitor was given, also by an earlier call. It stays
 	 * valid when other entries are added or removed.
+	 * @param detail What the visitor needs to know. It can be told more.
 	 */
-	virtual auto readDirectory(INode const& dir, Solace::uint64 offset, EntryVisitor const& visitor) -> Result<void> = 0;
+	virtual auto readDirectory(INode const& dir, Solace::uint64 offset, EntryDetail detail, EntryVisitor const& visitor)
+		-> Result<void> = 0;
 
 	virtual auto space(INode const& node) -> Result<Space> = 0;
 

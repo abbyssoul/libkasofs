@@ -25,6 +25,7 @@
 #include <cstdlib>  // system
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -145,6 +146,168 @@ struct HostFsTest : public ::testing::Test {
 //----------------------------------------------------------------------------------------------------------------------
 // Files
 //----------------------------------------------------------------------------------------------------------------------
+
+/// A tree of the host that counts what it is asked, and lets a test do something meanwhile.
+struct WatchedTree final : public TreeFilesystem {
+	struct Calls {
+		int						stats{0};
+		int						lookups{0};
+		std::function<void()>	afterStat{};
+	};
+
+	WatchedTree(std::unique_ptr<HostFS> tree, Calls& count)
+		: host{mv(tree)}
+		, calls{count}
+	{}
+
+	auto stat(INode const& node) noexcept -> kasofs::Result<INode> override {
+		calls.stats += 1;
+		auto result = host->stat(node);
+		if (calls.afterStat) {
+			calls.afterStat();
+		}
+		return result;
+	}
+
+	auto lookup(INode const& dir, StringView name) -> kasofs::Result<INode> override {
+		calls.lookups += 1;
+		return host->lookup(dir, name);
+	}
+
+	auto describe(INode const& dir, StringView name) -> kasofs::Result<INode> override {
+		return host->describe(dir, name);
+	}
+	auto root() -> kasofs::Result<INode> override { return host->root(); }
+	bool userCan(User user, INode const& node, Permissions op) const noexcept override {
+		return host->userCan(user, node, op);
+	}
+	auto createFile(INode const& dir, StringView name, FilePermissions perms, Permissions op)
+		-> kasofs::Result<NewFile> override { return host->createFile(dir, name, perms, op); }
+	auto createDirectory(INode const& dir, StringView name, FilePermissions perms) -> kasofs::Result<INode> override {
+		return host->createDirectory(dir, name, perms);
+	}
+	auto createSymlink(INode const& dir, StringView name, StringView target) -> kasofs::Result<INode> override {
+		return host->createSymlink(dir, name, target);
+	}
+	auto readSymlink(INode const& node, MutableMemoryView dest) -> kasofs::Result<size_type> override {
+		return host->readSymlink(node, dest);
+	}
+	auto link(INode const& dir, StringView name, INode const& target) -> kasofs::Result<void> override {
+		return host->link(dir, name, target);
+	}
+	auto remove(INode const& dir, StringView name) -> kasofs::Result<void> override { return host->remove(dir, name); }
+	auto rename(INode const& fromDir, StringView from, INode const& toDir, StringView to, bool replaces)
+		-> kasofs::Result<void> override { return host->rename(fromDir, from, toDir, to, replaces); }
+	auto setAttributes(INode const& node, INode const& wanted) -> kasofs::Result<void> override {
+		return host->setAttributes(node, wanted);
+	}
+	auto readDirectory(INode const& dir, uint64 offset, EntryDetail detail, EntryVisitor const& visitor)
+		-> kasofs::Result<void> override { return host->readDirectory(dir, offset, detail, visitor); }
+	auto space(INode const& node) -> kasofs::Result<Space> override { return host->space(node); }
+
+	FilePermissions defaultFilePermissions(NodeType type) const noexcept override {
+		return host->defaultFilePermissions(type);
+	}
+	auto createNode(NodeType type, User owner, FilePermissions perms) -> kasofs::Result<INode> override {
+		return host->createNode(type, owner, perms);
+	}
+	auto destroyNode(INode& node) -> kasofs::Result<void> override { return host->destroyNode(node); }
+	auto open(INode& node, Permissions op) -> kasofs::Result<OpenFID> override { return host->open(node, op); }
+	auto read(OpenFID fid, INode& node, size_type offset, MutableMemoryView dest) -> kasofs::Result<size_type> override {
+		return host->read(fid, node, offset, dest);
+	}
+	auto write(OpenFID fid, INode& node, size_type offset, MemoryView src) -> kasofs::Result<size_type> override {
+		return host->write(fid, node, offset, src);
+	}
+	auto seek(OpenFID fid, INode& node, size_type offset, SeekDirection direction)
+		-> kasofs::Result<size_type> override {
+		return host->seek(fid, node, offset, direction);
+	}
+	auto close(OpenFID fid, INode& node) -> kasofs::Result<void> override { return host->close(fid, node); }
+
+	std::unique_ptr<HostFS>	host;
+	Calls&					calls;
+};
+
+
+struct WatchedTreeTest : public HostFsTest {
+
+	void SetUp() override {
+		HostFsTest::SetUp();
+		auto maybeDriver = HostFS::make(view(disk.string()));
+		ASSERT_TRUE(maybeDriver.isOk());
+		auto const id = vfs->registerFilesystem(std::make_unique<WatchedTree>(maybeDriver.moveResult(), calls));
+		ASSERT_TRUE(id.isOk());
+		auto const mounted = vfs->mount(vfs->rootId(), "watched", *id);
+		ASSERT_TRUE(mounted.isOk());
+		root = *mounted;
+	}
+
+	WatchedTree::Calls	calls;
+};
+
+
+TEST_F(WatchedTreeTest, aDirectoryCanVanishDuringAnyOperation) {
+	put("file", "text");
+	auto const file = idOf("file");
+	auto const hold = vfs->hold(file);
+	auto const inVanishing = [&](auto&& operation) {
+		calls.afterStat = {};
+		fs::create_directory(disk / "dir");
+		auto const dir = idOf("dir");
+		// Others remove it right after it was looked at
+		calls.afterStat = [this]() { fs::remove_all(disk / "dir"); };
+		EXPECT_FALSE(operation(dir));
+		EXPECT_FALSE(fs::exists(disk / "dir"));
+	};
+
+	inVanishing([&](INode::Id dir) { return vfs->link(me, "other", dir, file).isOk(); });
+	inVanishing([&](INode::Id dir) { return vfs->unlink(me, dir, "file").isOk(); });
+	inVanishing([&](INode::Id dir) { return vfs->createDirectory(dir, "new", me).isOk(); });
+	inVanishing([&](INode::Id dir) {
+		return vfs->createFile(dir, "new", me, FilePermissions{0600}, Permissions::WRITE).isOk();
+	});
+	inVanishing([&](INode::Id dir) { return vfs->createSymlink(dir, "new", "target", me).isOk(); });
+	inVanishing([&](INode::Id dir) { return vfs->move(me, dir, "a", root, "b").isOk(); });
+	inVanishing([&](INode::Id dir) {
+		auto count = 0;
+		(void)vfs->readDirectory(me, dir, 0, [&](Entry const&, INode const&, uint64) noexcept { return ++count > 0; });
+		return count > 0;
+	});
+}
+
+TEST_F(WatchedTreeTest, theDriverIsAskedNoMoreThanNeeded) {
+	put("file", "text");
+	auto const file = idOf("file");
+	auto const hold = vfs->hold(file);
+
+	calls = {};
+	StringView const path[] = {"file"};
+	auto walked = 0;
+	auto const step = vfs->walk(me, root, path, [&](Entry const& entry, INode const& node) {
+		walked += 1;
+		EXPECT_EQ(file, entry.nodeId);
+		EXPECT_EQ(4U, node.dataSize);
+	});
+	EXPECT_TRUE(step.isOk());
+	EXPECT_EQ(1, walked);
+	EXPECT_EQ(1, calls.stats);  // Of the directory that the walk starts from
+	EXPECT_EQ(0, calls.lookups);  // The file has a node
+
+	{
+		auto maybeFile = vfs->open(me, file, ReadWrite);
+		ASSERT_TRUE(maybeFile.isOk());
+		calls = {};
+		EXPECT_EQ("text", read(*maybeFile));
+		EXPECT_TRUE((*maybeFile).write(StringView{"more"}.view()).isOk());
+		EXPECT_EQ(0, calls.stats);
+
+		// But attributes are always those of now
+		put("file", "longer text");
+		EXPECT_EQ(11U, (*(*maybeFile).stat()).dataSize);
+	}
+	EXPECT_EQ(1, calls.stats);
+}
 
 TEST_F(HostFsTest, readsAndWritesFilesOfTheHost) {
 	put("notes", "hello");
@@ -734,6 +897,90 @@ TEST_F(HostFsTest, nodesThatNothingUsesAreClosed) {
 
 	vfs.reset();
 	EXPECT_LT(openDescriptors(), before);
+}
+
+TEST_F(HostFsTest, usingOneFileOftenForgetsNoOthers) {
+	put("often", "");
+	put("once", "");
+	auto const once = idOf("once");
+	for (int i = 0; i < 1000; ++i) {
+		idOf("often");
+	}
+	EXPECT_TRUE(vfs->nodeById(once).isSome());
+	EXPECT_EQ(once, idOf("once"));
+}
+
+TEST_F(HostFsTest, theOldestUnusedNodeIsForgottenFirst) {
+	constexpr size_t Kept = 128;
+	for (size_t i = 0; i <= Kept; ++i) {
+		put(("file" + std::to_string(i)).c_str(), "");
+	}
+	std::vector<INode::Id> ids;
+	for (size_t i = 0; i < Kept; ++i) {
+		ids.push_back(idOf(view("file" + std::to_string(i))));
+	}
+	idOf("file0");  // Now file1 is the oldest
+	{
+		auto const hold = vfs->hold(ids[1]);  // Leaves the list, and comes back as the newest
+		auto const another = vfs->hold(ids[5]);
+	}
+	idOf(view("file" + std::to_string(Kept)));
+
+	EXPECT_TRUE(vfs->nodeById(ids[0]).isSome());
+	EXPECT_TRUE(vfs->nodeById(ids[1]).isSome());
+	EXPECT_TRUE(vfs->nodeById(ids[2]).isNone());
+	EXPECT_TRUE(vfs->nodeById(ids[3]).isSome());
+	EXPECT_TRUE(vfs->nodeById(ids[5]).isSome());
+}
+
+TEST_F(HostFsTest, listsKindsOnly) {
+	put("file", "text");
+	fs::create_directory(disk / "dir");
+	fs::create_symlink("file", disk / "link");
+	ASSERT_EQ(0, mkfifo((disk / "pipe").c_str(), 0600));
+
+	std::set<std::pair<std::string, NodeKind>> found;
+	EXPECT_TRUE(vfs->readDirectory(me, root, 0, [&](Entry const& entry, INode const& node, uint64) {
+		auto const name = std::string{entry.name.data(), entry.name.size()};
+		struct stat stats;
+		EXPECT_EQ(0, lstat((disk / name).c_str(), &stats));
+		EXPECT_EQ(stats.st_ino, node.fileId);
+		found.emplace(name, node.kind);
+		return true;
+	}, EntryDetail::Kind).isOk());
+
+	auto const expected = std::set<std::pair<std::string, NodeKind>>{
+			{"file", NodeKind::File}, {"dir", NodeKind::Directory}, {"link", NodeKind::Symlink}, {"pipe", NodeKind::Special}};
+	EXPECT_EQ(expected, found);
+}
+
+TEST_F(HostFsTest, namesCanBeAsLongAsTheSystemAllows) {
+	auto const longest = std::string(255, 'n');
+	auto const tooLong = std::string(256, 'n');
+	put(longest.c_str(), "text");
+	EXPECT_TRUE(vfs->find(root, view(longest)).isOk());
+	EXPECT_TRUE(vfs->find(root, view(tooLong)).isError());
+	EXPECT_TRUE(vfs->createDirectory(root, view(tooLong), me).isError());
+	EXPECT_TRUE(vfs->unlink(me, root, view(tooLong)).isError());
+	EXPECT_TRUE(vfs->unlink(me, root, view(longest)).isOk());
+	EXPECT_TRUE(fs::is_empty(disk));
+}
+
+TEST_F(HostFsTest, contentIsSharedOnce) {
+	put("notes", "text");
+	auto const before = openDescriptors();
+	{
+		auto maybeFile = vfs->open(me, idOf("notes"), ReadWrite);
+		ASSERT_TRUE(maybeFile.isOk());
+		auto const open = openDescriptors();
+		auto const first = (*maybeFile).share(Permissions::READ);
+		auto const second = (*maybeFile).share(Permissions::WRITE);
+		ASSERT_TRUE(first.isOk() && second.isOk());
+		EXPECT_EQ((*first).get(), (*second).get());
+		EXPECT_EQ(open, openDescriptors());
+		EXPECT_EQ("text", read(*maybeFile));  // The file itself is as usable as before
+	}
+	EXPECT_EQ(before + 1, openDescriptors());  // That of the node
 }
 
 TEST_F(HostFsTest, attributesHaveACapacity) {

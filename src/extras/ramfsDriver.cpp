@@ -10,6 +10,7 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>  // std::copy_n, std::min
 #include <ctime>  // std::time
 #include <new>  // std::bad_alloc
 #include <stdexcept>  // std::length_error
@@ -35,7 +36,7 @@ RamFS::createNode(NodeType type, User owner, FilePermissions perms) {
 	node.vfsData = nextId();
 	node.atime = nodeEpochTime();
 	node.mtime = nodeEpochTime();
-	_dataStore.emplace(node.vfsData, ByteBuffer{});
+	_dataStore.emplace(node.vfsData, Content{});
 
 	return mv(node);
 }
@@ -49,7 +50,7 @@ RamFS::destroyNode(INode& node) {
 
 	auto const it = _dataStore.find(node.vfsData);
 	if (it != _dataStore.end()) {
-		_totalSize -= it->second.size();
+		_totalSize -= it->second.size;
 		_dataStore.erase(it);
 	}
 
@@ -79,23 +80,30 @@ RamFS::read(OpenFID, INode& node, size_type offset, MutableMemoryView dest) {
 	if (it == _dataStore.end())
 		return makeError(GenericError::BADF, "RamFS::read");
 
-	auto& buffer = it->second;
-	if (offset >= buffer.size())
+	auto const& content = it->second;
+	if (offset >= content.size)
 		return Ok(size_type{0});
 
-	auto data = wrapMemory(buffer.data() + offset, buffer.size() - offset).slice(0, dest.size());
-	auto isOk = dest.write(data);
-	if (!isOk) {
-		return isOk.moveError();
+	auto const count = std::min<size_type>(dest.size(), content.size - offset);
+	for (size_type done = 0; done < count;) {
+		auto const& block = content.blocks[(offset + done) / BlockSize];
+		auto const start = (offset + done) % BlockSize;
+		auto const size = std::min(BlockSize - start, count - done);
+		auto const stored = std::min(size, block.size() - std::min<size_type>(block.size(), start));
+
+		auto const data = block.begin() + static_cast<std::ptrdiff_t>(std::min<size_type>(start, block.size()));
+		auto const part = std::copy_n(data, stored, dest.begin() + done);
+		std::fill_n(part, size - stored, byte{0});
+		done += size;
 	}
 
-	return Ok(data.size());
+	return Ok(count);
 }
 
 
 kasofs::Result<void>
-RamFS::resize(ByteBuffer& buffer, size_type newSize, StringLiteral tag) {
-	auto const oldSize = size_type{buffer.size()};
+RamFS::resize(Content& content, size_type newSize, StringLiteral tag) {
+	auto const oldSize = content.size;
 	if (newSize > oldSize) {
 		if (newSize > _limits.maxFileSize) {
 			return makeError(GenericError::FBIG, tag);
@@ -105,18 +113,28 @@ RamFS::resize(ByteBuffer& buffer, size_type newSize, StringLiteral tag) {
 		}
 	}
 
+	auto& blocks = content.blocks;
 	try {
-		buffer.resize(static_cast<ByteBuffer::size_type>(newSize));  // New bytes, if any, are zeros
+		blocks.resize(newSize / BlockSize + (newSize % BlockSize != 0 ? 1 : 0));
 	} catch (std::bad_alloc const&) {
 		return makeError(GenericError::NOMEM, tag);
 	} catch (std::length_error const&) {
 		return makeError(GenericError::FBIG, tag);
 	}
 
-	_totalSize = _totalSize - oldSize + newSize;
-	if (buffer.capacity() / 2 > buffer.size()) {  // Or memory use could stay at the peak size of every file
-		buffer.shrink_to_fit();
+	if (newSize < oldSize) {  // Or memory use could stay at the peak size of every file
+		auto const rest = newSize % BlockSize;
+		if (rest != 0 && blocks.back().size() > rest) {
+			blocks.back().resize(rest);
+			blocks.back().shrink_to_fit();
+		}
+		if (blocks.capacity() / 2 > blocks.size()) {
+			blocks.shrink_to_fit();
+		}
 	}
+
+	content.size = newSize;
+	_totalSize = _totalSize - oldSize + newSize;
 
 	return Ok();
 }
@@ -133,27 +151,53 @@ RamFS::write(OpenFID, INode& node, size_type offset, MemoryView src) {
 	if (it == _dataStore.end())
 		return makeError(GenericError::BADF, "RamFs::write");
 
-	auto& buffer = it->second;
+	auto& content = it->second;
 	if (src.empty())
 		return Ok(size_type{0});
 
 	if (offset > _limits.maxFileSize || src.size() > _limits.maxFileSize - offset)  // Before the sum can wrap around
 		return makeError(GenericError::FBIG, "RamFs::write");
 
+	auto const oldSize = content.size;
 	auto const newSize = offset + src.size();
-	if (buffer.size() < newSize) {
-		auto resized = resize(buffer, newSize, "RamFs::write");
+	if (oldSize < newSize) {
+		auto resized = resize(content, newSize, "RamFs::write");
 		if (!resized)
 			return resized.moveError();
 	}
-	auto writeResult = wrapMemory(buffer.data(), buffer.size())
-			.slice(offset, buffer.size())
-			.write(src);
 
-	if (!writeResult)
-		return writeResult.moveError();
+	// First get all the memory, and then change data: that can not fail
+	try {
+		for (auto at = offset - offset % BlockSize; at < newSize; at += BlockSize) {
+			auto& block = content.blocks[at / BlockSize];
+			auto const needed = std::min(BlockSize, newSize - at);
+			if (block.capacity() < needed) {
+				block.reserve(std::min<size_type>(BlockSize, std::max<size_type>(needed, 2 * block.capacity())));
+			}
+		}
+	} catch (std::bad_alloc const&) {
+		if (oldSize < newSize) {
+			resize(content, oldSize, "RamFs::write");
+		}
+		return makeError(GenericError::NOMEM, "RamFs::write");
+	}
 
-	node.dataSize = buffer.size();
+	for (size_type done = 0; done < src.size();) {
+		auto& block = content.blocks[(offset + done) / BlockSize];
+		auto const start = (offset + done) % BlockSize;
+		auto const size = std::min<size_type>(BlockSize - start, src.size() - done);
+		auto const part = src.slice(done, done + size);
+		if (block.size() < start) {
+			block.resize(start);  // A gap
+		}
+
+		auto const replaced = std::min<size_type>(size, block.size() - start);
+		std::copy_n(part.begin(), replaced, block.begin() + static_cast<std::ptrdiff_t>(start));
+		block.insert(block.end(), part.begin() + replaced, part.end());
+		done += size;
+	}
+
+	node.dataSize = content.size;
 	node.mtime = nodeEpochTime();
 
 	return Ok(src.size());

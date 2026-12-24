@@ -17,6 +17,7 @@
 #include "kasofs/treeFilesystem.hpp"
 
 #include <memory>
+#include <unordered_map>
 
 
 namespace kasofs {
@@ -28,7 +29,8 @@ namespace kasofs {
  * decides what is allowed, access control lists included. Others are refused everything.
  *
  * What: nothing outside of the directory can be reached. Symbolic links are shown, read and made, but never followed.
- * What is mounted below the directory is not shown. Devices, pipes and sockets are listed as files that can not be
+ * What is mounted below the directory can not be reached. It is not shown either, but for a file that something is
+ * mounted on: a listing without attributes has its name. Devices, pipes and sockets are listed as files that can not be
  * opened.
  *
  * Every node in use takes a file descriptor of the process, and every open file one more.
@@ -51,6 +53,7 @@ struct HostFS final : public TreeFilesystem {
 	bool userCan(User user, INode const& node, Permissions op) const noexcept override;
 	Result<INode> stat(INode const& node) noexcept override;
 	Result<INode> lookup(INode const& dir, Solace::StringView name) override;
+	Result<INode> describe(INode const& dir, Solace::StringView name) override;
 	Result<NewFile> createFile(INode const& dir, Solace::StringView name, FilePermissions perms, Permissions op) override;
 	Result<INode> createDirectory(INode const& dir, Solace::StringView name, FilePermissions perms) override;
 	Result<INode> createSymlink(INode const& dir, Solace::StringView name, Solace::StringView target) override;
@@ -60,7 +63,8 @@ struct HostFS final : public TreeFilesystem {
 	Result<void> rename(INode const& fromDir, Solace::StringView from, INode const& toDir, Solace::StringView to,
 						bool replaces) override;
 	Result<void> setAttributes(INode const& node, INode const& wanted) override;
-	Result<void> readDirectory(INode const& dir, Solace::uint64 offset, EntryVisitor const& visitor) override;
+	Result<void> readDirectory(INode const& dir, Solace::uint64 offset, EntryDetail detail,
+							   EntryVisitor const& visitor) override;
 	Result<Space> space(INode const& node) override;
 
 	/**
@@ -97,6 +101,8 @@ private:
 	Solace::uint64	_device;  //!< Inode numbers are unique on one device only: nothing on another one is served
 	Solace::uint32	_uid;
 	std::unique_ptr<Watches>	_watches;  //!< Made when the first file is watched
+	/// Content of the open files that were shared. It has the descriptor of the file from then on.
+	std::unordered_map<OpenFID, std::shared_ptr<SharedContent>>	_shared;
 };
 
 

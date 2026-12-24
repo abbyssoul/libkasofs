@@ -470,13 +470,13 @@ public:
 				return makeError(Solace::GenericError::PERM, "walk");
 			}
 
-			auto maybeEntry = step(resultingEntry.nodeId, pathSegment);
-			if (!maybeEntry) {
-				return maybeEntry.moveError();
+			auto maybeFound = step(resultingEntry.nodeId, pathSegment);
+			if (!maybeFound) {
+				return maybeFound.moveError();
 			}
 
-			resultingEntry = maybeEntry.moveResult();
-			maybeNode = nodeById(resultingEntry.nodeId);
+			resultingEntry = (*maybeFound).entry;
+			maybeNode = (*maybeFound).node;
 			if (!maybeNode) {  // FIXME: It is fs consistency error if entry.index does not exist. Must be hadled here.
 				return makeError(Solace::GenericError::NXIO, "walk");
 			}
@@ -531,9 +531,11 @@ public:
 	 * @param offset 0 for the first entry, or an offset that the visitor was given. In a mounted tree it stays valid when
 	 * entries are added or removed. In memory it counts entries, so that others can then be skipped or repeated.
 	 * @param visitor Must not change the directory. The entry has no node id if the directory is in a mounted tree.
+	 * @param detail What the visitor needs to know. Less is several times faster in a mounted tree.
 	 */
 	Result<void>
-	readDirectory(User user, INode::Id dirId, Solace::uint64 offset, EntryVisitor const& visitor);
+	readDirectory(User user, INode::Id dirId, Solace::uint64 offset, EntryVisitor const& visitor,
+				  EntryDetail detail = EntryDetail::Attributes);
 
 	/// Return iterator for directory's entries of the give dirNode, which has to be in memory: @see readDirectory.
 	Result<EntriesEnumerator>
@@ -551,16 +553,28 @@ public:
 
 protected:
 
+	/// An entry of a directory, and the node it leads to: none if that does not exist.
+	struct Found {
+		Entry					entry;
+		Solace::Optional<INode>	node;
+	};
+
+	/// A directory of a mounted tree, as it was when the access to it was checked.
+	struct TreeDirectory {
+		TreeFilesystem*	fs;
+		INode			node;
+	};
+
 	/// One step of a walk. '.' is the directory itself and '..' its parent: the root is its own parent.
-	Result<Entry>
+	Result<Found>
 	step(INode::Id dir, Solace::StringView name) const;
 
 	/// Keep the state of a node after its driver used it. The driver of a mounted tree keeps it itself.
 	Result<void>
 	storeNode(INode::Id id, INode inode);
 
-	/// Driver of a mounted tree, if the user can perform an operation on a directory of it.
-	Result<TreeFilesystem*>
+	/// A directory with its driver, if the user can perform an operation on it. The driver is null if it is in memory.
+	Result<TreeDirectory>
 	treeOf(User user, INode::Id dir, Permissions op, Solace::StringLiteral tag) const;
 
 	/// Driver that serves the node.
@@ -597,6 +611,10 @@ protected:
 	/// A node that exists, linked or not. @see nodeById for linked nodes only.
 	Solace::Optional<INode>
 	liveNode(INode::Id id) const noexcept;
+
+	/// A node to give to its driver: as liveNode, but the attributes of one in a mounted tree can be old.
+	Solace::Optional<INode>
+	usedNode(INode::Id id) const noexcept;
 
 	/// Destroy the node if it has neither links nor pins.
 	void

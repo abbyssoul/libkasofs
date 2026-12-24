@@ -50,9 +50,8 @@ TreeNodes::addRoot(TreeFilesystem& fs, VfsId fsId, INode::Id mountedIn) {
 	return fs.root()
 			.then([&](INode&& node) { return adopt(fs, fsId, mv(node)); })
 			.then([&](INode::Id id) {
-				auto& slot = *slotOf(id);
-				slot.isRoot = true;
-				slot.pins += 1;
+				slotOf(id)->isRoot = true;
+				pin(id);
 				setParent(id, mountedIn);
 				return id;
 			});
@@ -89,6 +88,17 @@ TreeNodes::stat(INode::Id id) const noexcept {
 	auto node = *maybeNode;
 	node.fsTypeId = slot->inode.fsTypeId;
 	return node;
+}
+
+
+Optional<INode>
+TreeNodes::nodeOf(INode::Id id) const noexcept {
+	auto const* const slot = slotOf(id);
+	if (!slot) {
+		return none;
+	}
+
+	return slot->inode;
 }
 
 
@@ -197,7 +207,7 @@ TreeNodes::add(INode::Id dir, StringView name, INode&& node) {
 }
 
 
-kasofs::Result<Entry>
+kasofs::Result<TreeNodes::Found>
 TreeNodes::find(INode::Id dir, StringView name) {
 	auto const* const dirSlot = slotOf(dir);
 	if (!dirSlot) {
@@ -205,12 +215,42 @@ TreeNodes::find(INode::Id dir, StringView name) {
 	}
 
 	touch(dir);
-	auto maybeNode = dirSlot->fs->lookup(dirSlot->inode, name);
+	auto& fs = *dirSlot->fs;
+	auto const fsId = dirSlot->inode.fsTypeId;
+	auto maybeSeen = fs.describe(dirSlot->inode, name);
+	if (!maybeSeen) {
+		return maybeSeen.moveError();
+	}
+
+	// The driver keeps the file of a node, so another one with the same id is not possible
+	if (auto const known = knownFile(fsId, (*maybeSeen).fileId)) {
+		auto const id = *known;
+		auto node = *maybeSeen;
+		node.fsTypeId = fsId;
+		node.vfsData = slotOf(id)->inode.vfsData;
+
+		touch(id);
+		if (node.kind == NodeKind::Directory) {
+			setParent(id, dir);
+		}
+		auto const linkId = linkTo(id, dir, name);
+		return kasofs::Result<Found>{types::okTag, Found{toEntry(linkId, _links.at(linkId)), node}};
+	}
+
+	auto maybeNode = fs.lookup(dirSlot->inode, name);
 	if (!maybeNode) {
 		return maybeNode.moveError();
 	}
 
-	return add(dir, name, maybeNode.moveResult());
+	auto node = *maybeNode;
+	node.fsTypeId = fsId;
+	auto maybeEntry = add(dir, name, maybeNode.moveResult());
+	if (!maybeEntry) {
+		return maybeEntry.moveError();
+	}
+
+	node.vfsData = slotOf((*maybeEntry).nodeId)->inode.vfsData;  // Others can have put a known file there meanwhile
+	return kasofs::Result<Found>{types::okTag, Found{*maybeEntry, node}};
 }
 
 
@@ -225,15 +265,13 @@ TreeNodes::entryByLink(INode::Id dir, LinkId linkId) const {
 	// Others can have removed the name, or given it to another file
 	auto const& link = found->second;
 	auto const entry = toEntry(linkId, link);
-	auto maybeNode = dirSlot->fs->lookup(dirSlot->inode, entry.name);
+	auto const maybeNode = dirSlot->fs->describe(dirSlot->inode, entry.name);
 	if (!maybeNode) {
 		return none;
 	}
 
-	auto node = *maybeNode;
 	auto const* const slot = slotOf(link.node);
-	auto const isSame = slot && slot->inode.fileId == node.fileId;
-	dirSlot->fs->destroyNode(node);
+	auto const isSame = slot && slot->inode.fileId == (*maybeNode).fileId;
 
 	return isSame ? Optional<Entry>{entry} : none;
 }
@@ -271,7 +309,7 @@ TreeNodes::rename(INode::Id fromDir, StringView from, INode::Id toDir, StringVie
 		return maybeSource.moveError();
 	}
 
-	auto const source = *maybeSource;
+	auto const source = (*maybeSource).entry;
 	auto const* const fromSlot = slotOf(fromDir);
 	auto const* const toSlot = slotOf(toDir);
 	if (!fromSlot || !toSlot) {
@@ -326,7 +364,7 @@ TreeNodes::setParent(INode::Id id, INode::Id parent) {
 
 
 void
-TreeNodes::dropParent(INode::Id id) {
+TreeNodes::dropParent(INode::Id id) noexcept {
 	auto* const slot = slotOf(id);
 	if (slot && slot->hasParent) {
 		slot->hasParent = false;
@@ -342,14 +380,8 @@ TreeNodes::knownAs(INode::Id dir, StringView name) const {
 		return none;
 	}
 
-	auto maybeNode = dirSlot->fs->lookup(dirSlot->inode, name);
-	if (!maybeNode) {
-		return none;
-	}
-
-	auto node = *maybeNode;
-	dirSlot->fs->destroyNode(node);
-	return knownFile(dirSlot->inode.fsTypeId, node.fileId);
+	auto const maybeNode = dirSlot->fs->describe(dirSlot->inode, name);
+	return maybeNode ? knownFile(dirSlot->inode.fsTypeId, (*maybeNode).fileId) : none;
 }
 
 
@@ -405,12 +437,13 @@ void
 TreeNodes::pin(INode::Id id) noexcept {
 	if (auto* const slot = slotOf(id)) {
 		slot->pins += 1;
+		removeIdle(*slot);
 	}
 }
 
 
 void
-TreeNodes::unpin(INode::Id id) {
+TreeNodes::unpin(INode::Id id) noexcept {
 	auto* const slot = slotOf(id);
 	if (!slot || slot->pins == 0) {
 		return;
@@ -422,36 +455,53 @@ TreeNodes::unpin(INode::Id id) {
 
 
 void
-TreeNodes::touch(INode::Id id) {
+TreeNodes::touch(INode::Id id) noexcept {
 	auto* const slot = slotOf(id);
 	if (!slot || slot->pins > 0) {
 		return;
 	}
 
-	slot->idleSince = ++_clock;
-	_idle.emplace_back(id, slot->idleSince);
+	removeIdle(*slot);
+	auto const index = id.index - FirstIndex;
+	slot->isIdle = true;
+	slot->previousIdle = _newestIdle;
+	(_newestIdle == NoSlot ? _oldestIdle : _slots[_newestIdle].nextIdle) = index;
+	_newestIdle = index;
+	_idleCount += 1;
+
 	if (_isEvicting) {  // Destroying a directory releases its parent
 		return;
 	}
 
 	_isEvicting = true;
-	while (_idle.size() > MaxIdle) {
-		auto const [oldest, since] = _idle.front();
-		_idle.pop_front();
-		auto const* const old = slotOf(oldest);
-		if (old && old->pins == 0 && old->idleSince == since) {
-			destroy(oldest);
-		}
+	while (_idleCount > MaxIdle) {
+		destroy(INode::Id{FirstIndex + _oldestIdle, _slots[_oldestIdle].gen});
 	}
 	_isEvicting = false;
 }
 
 
 void
-TreeNodes::destroy(INode::Id id) {
+TreeNodes::removeIdle(Slot& slot) noexcept {
+	if (!slot.isIdle) {
+		return;
+	}
+
+	(slot.previousIdle == NoSlot ? _oldestIdle : _slots[slot.previousIdle].nextIdle) = slot.nextIdle;
+	(slot.nextIdle == NoSlot ? _newestIdle : _slots[slot.nextIdle].previousIdle) = slot.previousIdle;
+	slot.isIdle = false;
+	slot.previousIdle = NoSlot;
+	slot.nextIdle = NoSlot;
+	_idleCount -= 1;
+}
+
+
+void
+TreeNodes::destroy(INode::Id id) noexcept {
 	dropParent(id);
 
 	auto& slot = *slotOf(id);
+	removeIdle(slot);
 	for (auto const linkId : slot.links) {
 		_links.erase(linkId);
 	}

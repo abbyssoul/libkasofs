@@ -20,7 +20,9 @@
 
 #include <solace/utils.hpp>  // exchange
 
+#include <map>
 #include <string>  // std::string
+#include <string_view>
 #include <unordered_map>
 #include <utility>  // std::swap
 
@@ -72,7 +74,14 @@ struct Link {
  * the names first to change a directory while going through it. begin() can be called again after a change.
  */
 struct EntriesEnumerator {
-	using Entries = std::unordered_map<std::string, Link>;
+	/// Order of names, by their bytes. It is transparent, so that a name can be found without making a string of it.
+	struct NameOrder {
+		using is_transparent = void;
+
+		bool operator() (std::string_view lhs, std::string_view rhs) const noexcept { return lhs < rhs; }
+	};
+
+	using Entries = std::map<std::string, Link, NameOrder>;
 	using Iter = Entries::const_iterator;
 
 	struct Iterator {

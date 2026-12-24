@@ -27,7 +27,7 @@ File::~File() {
 		return;
 	}
 
-	if (auto maybeNode = _vfs->liveNode(_nodeId)) {
+	if (auto maybeNode = _vfs->usedNode(_nodeId)) {
 		auto node = *maybeNode;
 		if (auto maybeFs = _vfs->findFsOf(node)) {
 			(*maybeFs)->close(_fid, node);  // Nothing is left to report a close error to
@@ -45,7 +45,7 @@ File::update(StringLiteral tag, F&& operation) {
 	if (!_vfs)
 		return makeError(GenericError::NODEV, tag);
 
-	auto maybeNode = _vfs->liveNode(_nodeId);
+	auto maybeNode = _vfs->usedNode(_nodeId);
 	if (!maybeNode) {
 		return makeError(GenericError::BADF, tag);
 	}

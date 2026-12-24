@@ -31,7 +31,10 @@ namespace kasofs {
  * if the file would be too large, and NOSPC if all files together would be. The limits count bytes of files. The memory
  * allocated for them can be up to twice that, as a file that grows is given room to grow further.
  *
- * A file can be written past its end: the gap reads as zeros, and counts as data.
+ * Data is kept in blocks, so a file can grow without copying what it has.
+ *
+ * A file can be written past its end: the gap reads as zeros, and counts as data. It takes no memory until it is
+ * written.
  */
 struct RamFS final : public kasofs::Filesystem {
 
@@ -93,19 +96,25 @@ struct RamFS final : public kasofs::Filesystem {
 
 protected:
 	using DataId = INode::VfsData;
-	using ByteBuffer = std::vector<Solace::byte>;
+	static constexpr size_type BlockSize = 64 * 1024;
+
+	struct Content {
+		/// Each has the beginning of its BlockSize bytes of the file. What a block does not have reads as zeros.
+		std::vector<std::vector<Solace::byte>>	blocks{};
+		size_type								size{0};
+	};
 
 	DataId nextId() noexcept { return _idBase++; }
 
 private:
 	/// Change the size of a file's data within the limits. On error nothing is changed.
 	kasofs::Result<void>
-	resize(ByteBuffer& buffer, size_type newSize, Solace::StringLiteral tag);
+	resize(Content& content, size_type newSize, Solace::StringLiteral tag);
 
 	Limits									_limits;
 	size_type								_totalSize{0};
 	DataId									_idBase{0};
-	std::unordered_map<DataId, ByteBuffer>	_dataStore;
+	std::unordered_map<DataId, Content>		_dataStore;
 };
 
 

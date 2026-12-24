@@ -29,8 +29,9 @@ Drivers do not keep file positions. A `File` has one for reading and one for wri
 offset. A read at or past the end returns nothing.
 
 `RamFS` limits the size of a file and of all files together, and checks both before it changes anything. A write past the
-end leaves a gap that reads as zeros and counts as data. The memory allocated can be up to twice the size of the data,
-as growing files get room to grow further.
+end leaves a gap that reads as zeros and counts as data, but takes no memory. Data is kept in blocks of 64 KiB, so that
+a file that grows is never copied as a whole, which would hold up everybody else. The memory allocated can be up to
+twice the size of the data, as the blocks of small files get room to grow further.
 
 A read or a write can take long. A driver that implements `share` lets other threads do it: a `SharedContent` refers to
 nothing but the content, so it stays usable when the file is closed or the VFS is gone. Its `splice` puts data into a
@@ -43,15 +44,20 @@ A driver that keeps directories itself implements `TreeFilesystem`. `Vfs::mount`
 in memory. The mount stays as long as the VFS: there is no unmount, and the name can not be removed or renamed.
 
 The driver alone knows what the tree contains, and it can change at any time without the VFS being told. So the VFS asks
-each time: every lookup, listing and `nodeById` goes to the driver, and nothing is cached. What the VFS does keep is a
-table of the nodes in use, `TreeNodes`:
+each time: every lookup, listing and `nodeById` goes to the driver, and nothing is cached. But it asks once for each
+step: something it has checked can be gone when it asks again. What the VFS does keep is a table of the nodes in use,
+`TreeNodes`:
 
-- A node is made when its file is looked up. The same file has the same node as long as it is in the table, whatever name
-  it was found by. The driver tells files apart by `INode::fileId`.
+- A node is made when its file is looked up. The VFS first has the driver describe the file, which takes one system call
+  instead of three, and looks it up only if it has no node. The same file has the same node as long as it is in the
+  table, whatever name it was found by. The driver tells files apart by `INode::fileId`.
 - A node stays while something holds it: an open file, a `Vfs::Hold`, or a directory below it. After that, the last 128
   are kept, so that a caller can use an id it has just got. To keep an id for longer, take a `Hold`.
 - Ids of these nodes have an index of 0x80000000 or more. A file that is dropped from the table and found again has
   another id. Use `fileId` to recognise a file over time.
+- To read and write, a driver is given the node as it once was, and needs no more. Attributes that somebody asks for
+  are always those of now.
+- A listing can be of names and kinds only, `EntryDetail::Kind`. It takes a third of the time, as no file is looked at.
 - The parent of a directory is the one it was last found in. `..` from a directory that others have moved leads to the
   old parent until the directory is looked up at its new place.
 
@@ -91,7 +97,8 @@ such a descriptor with a single name, so no path is ever resolved and nobody can
 
 - **Never outside.** Symbolic links are shown as such and never followed. Files of another file system, such as what is
   mounted below the directory, are hidden: their inode numbers could be the same as those of other files.
-  An overlay file system with layers on different devices looks like that too, and can not be served.
+  An overlay file system with layers on different devices looks like that too, and can not be served. A listing of
+  kinds only looks at directories, so it does show the name of a file that something is mounted on.
 - **One user.** Only the user that the process runs as is let in, and the kernel decides what they can do, access control
   lists included. To serve several users, the process would have to change its identity for each request.
 - **Large writes go to the disk soon.** The kernel would keep them in memory for some seconds, and then a sync has to
@@ -99,6 +106,8 @@ such a descriptor with a single name, so no path is ever resolved and nobody can
   file. This does not make them safe: only a sync does. On a slow disk, programs that never sync can take longer.
 - **Special files.** Devices, pipes and sockets are listed without permissions and can not be opened. None can be made.
 - **Set-user-id** bits are not shown, and are dropped when the permissions of a file are changed.
+- **Shared content** is one object for each open file, however often it is asked for. It takes over the descriptor, and
+  closes it when nobody uses it any more.
 - **Limits.** Each node in use takes a descriptor and each open file another one. The umask limits the permissions of new
   files. Extended attributes are not shown. `/proc` has to be mounted.
 
