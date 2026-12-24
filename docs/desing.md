@@ -68,6 +68,9 @@ such a descriptor with a single name, so no path is ever resolved and nobody can
   An overlay file system with layers on different devices looks like that too, and can not be served.
 - **One user.** Only the user that the process runs as is let in, and the kernel decides what they can do, access control
   lists included. To serve several users, the process would have to change its identity for each request.
+- **Large writes go to the disk soon.** The kernel would keep them in memory for some seconds, and then a sync has to
+  wait for all of that. So the driver has it begin at once with writes of 64 KiB or more, past the first 8 MiB of a
+  file. This does not make them safe: only a sync does. On a slow disk, programs that never sync can take longer.
 - **Special files.** Devices, pipes and sockets are listed without permissions and can not be opened. None can be made.
 - **Set-user-id** bits are not shown, and are dropped when the permissions of a file are changed.
 - **Limits.** Each node in use takes a descriptor and each open file another one. The umask limits the permissions of new

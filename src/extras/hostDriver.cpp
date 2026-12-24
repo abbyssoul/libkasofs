@@ -160,6 +160,23 @@ readFrom(int fd, Filesystem::size_type offset, MutableMemoryView dest) noexcept 
 	}
 }
 
+/// Writes of at least this size are for the disk soon, if they are past the beginning of the file, @see startStoring.
+constexpr Filesystem::size_type LargeWrite = 64 * 1024;
+/// What is written before this offset is left to the kernel: small files are often removed or replaced soon.
+constexpr off_t EndOfSmallFiles = 8 * 1024 * 1024;
+
+/**
+ * Have the kernel begin to put what was written on the disk, instead of some seconds later. Otherwise most of a large
+ * file is still in memory when it is synced, and the client has to wait for all of that then. This does not wait for
+ * the disk, unless it has more to do than it can queue. It promises nothing: the sync does, and it reports errors.
+ */
+void
+startStoring(int fd, off_t offset, Filesystem::size_type size) noexcept {
+	if (size >= LargeWrite && offset >= EndOfSmallFiles) {
+		sync_file_range(fd, offset, static_cast<off_t>(size), SYNC_FILE_RANGE_WRITE);
+	}
+}
+
 kasofs::Result<Filesystem::size_type>
 writeTo(int fd, Filesystem::size_type offset, MemoryView src) noexcept {
 	auto const position = toOffset(offset, "write");
@@ -180,6 +197,7 @@ writeTo(int fd, Filesystem::size_type offset, MemoryView src) noexcept {
 			return makeErrno("write");
 		}
 	}
+	startStoring(fd, *position, written);
 
 	return Ok(mv(written));
 }

@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,7 +32,10 @@
 #include <vector>
 
 #include <fcntl.h>  // posix_fadvise
+#include <linux/magic.h>  // TMPFS_MAGIC
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 
@@ -203,6 +207,50 @@ TEST_F(HostFsTest, sharingNeedsTheModeOfTheFile) {
 	EXPECT_TRUE((*writer).share(Permissions::READ).isError());
 	byte buffer[4];
 	EXPECT_TRUE((*writer).readAtOnce(0, wrapMemory(buffer)).isError());
+}
+
+/// How many pages of a part of a file still have to be put on the disk, and nobody has begun to. None if not known.
+static std::optional<uint64>
+countDirtyPages(fs::path const& path, uint64 offset, uint64 size) {
+	struct { uint64 offset, size; } const range{offset, size};
+	struct { uint64 cached, dirty, inWriteback, evicted, recentlyEvicted; } pages{};
+	constexpr int CacheStat = 451;  // Since Linux 6.5, and not in every C library
+	struct statfs system{};
+	auto const fd = ::open(path.c_str(), O_RDONLY);
+	auto const isKnown = fstatfs(fd, &system) == 0 && system.f_type != TMPFS_MAGIC
+			&& syscall(CacheStat, fd, &range, &pages, 0) == 0;
+	::close(fd);
+	return isKnown ? std::optional<uint64>{pages.dirty} : std::nullopt;
+}
+
+TEST_F(HostFsTest, largeWritesGoToTheDiskSoon) {
+	constexpr size_t Block = 1024 * 1024;
+	put("large", "");
+	auto maybeFile = vfs->open(me, idOf("large"), Permissions::WRITE);
+	ASSERT_TRUE(maybeFile.isOk());
+	auto maybeContent = (*maybeFile).share(Permissions::WRITE);
+	ASSERT_TRUE(maybeContent.isOk());
+
+	auto const text = std::string(Block, 'x');
+	for (size_t i = 0; i < 24; ++i) {
+		auto const written = (**maybeContent).write(i * Block, wrapMemory(text.data(), text.size()));
+		ASSERT_TRUE(written.isOk());
+		EXPECT_EQ(Block, *written);
+	}
+	// Small ones are not worth it: the kernel does better with many of them together
+	auto const small = (**maybeContent).write(30 * Block, wrapMemory(text.data(), 5000));
+	ASSERT_TRUE(small.isOk());
+
+	auto const later = countDirtyPages(disk / "large", 8 * Block, 16 * Block);
+	if (!later) {
+		GTEST_SKIP() << "The files are not on a disk, or the kernel does not tell";
+	}
+	EXPECT_EQ(0U, *later);
+	EXPECT_LT(0U, *countDirtyPages(disk / "large", 0, 8 * Block));
+	EXPECT_LT(0U, *countDirtyPages(disk / "large", 30 * Block, 5000));
+	EXPECT_TRUE((**maybeContent).sync().isOk());
+	EXPECT_EQ(0U, *countDirtyPages(disk / "large", 0, 31 * Block));
+	EXPECT_EQ(24 * Block, get("large").find('\0'));
 }
 
 TEST_F(HostFsTest, readsAtOnceWhatIsInMemory) {
