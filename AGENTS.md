@@ -20,7 +20,13 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
   `bash ci/export-deps.sh` (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts).
 - `make test` runs `conan install` only when `build/<type>/CMakeCache.txt` is missing. After changing a sibling
   dependency, export it again (`conan export .` in its checkout) and delete that file, or the build keeps the old
-  package: this hid a libkasofs fix from libapsio's tests more than once.
+  package: this hid a libkasofs fix from libapsio's tests more than once. A new `CPPSTD` needs the same. Passing
+  `-DCMAKE_CXX_STANDARD` to CMake does nothing, as Conan's toolchain file sets it: a "C++23" run was C++17. Check with
+  `-std=` in the output of a verbose build.
+- `noexcept` functions must not allocate, not even a `std::string` for a lookup: a failure ends the server for all its
+  clients. `HostFS::unwatch` did, when a client disconnected. `test/test_hostfsAllocation.cpp` fails all allocations
+  while a watch is released: extend it for other functions of this kind. Run such tests on tmpfs (`/dev/shm`): file
+  handles of ext4 are so short that `std::string` holds them without allocating, which hides the mistake.
 - Node ids are an index slot and a generation. Slots are never erased or shifted: that once broke every later node id.
   The slot of a destroyed node is used again with a new generation, so ids are never reused. Compare whole ids, not the
   index alone. libapsio builds `qid.path` from them, and fids keep only ids: see docs/desing.md.
