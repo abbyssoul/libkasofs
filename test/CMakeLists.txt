@@ -35,3 +35,12 @@ add_test(
     NAME test_${PROJECT_NAME}
     COMMAND test_${PROJECT_NAME}
     )
+
+# This test replaces operator new, which must not affect the others.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_hostfsAllocation EXCLUDE_FROM_ALL test_hostfsAllocation.cpp)
+  target_link_libraries(test_hostfsAllocation PRIVATE ${PROJECT_NAME})
+  add_dependencies(test_${PROJECT_NAME} test_hostfsAllocation)
+  add_test(NAME test_hostfsAllocation COMMAND test_hostfsAllocation)
+  set_tests_properties(test_hostfsAllocation PROPERTIES SKIP_RETURN_CODE 77)
+endif()

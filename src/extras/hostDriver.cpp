@@ -13,11 +13,14 @@
 #include <algorithm>  // std::min
 #include <cerrno>
 #include <climits>  // NAME_MAX
+#include <cstddef>  // offsetof
 #include <cstdio>
 #include <cstring>  // memcpy
+#include <functional>  // std::less
 #include <limits>
+#include <map>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -301,8 +304,8 @@ struct HostFS::Watches {
 		: events{queue.release()}
 	{}
 
-	Descriptor								events;
-	std::unordered_map<std::string, uint64>	fileIds{};
+	Descriptor									events;
+	std::map<std::string, uint64, std::less<>>	fileIds{};  //!< Can be searched without making a string
 };
 
 
@@ -630,26 +633,41 @@ eventsOf(INode const& node) noexcept {
 	return FAN_ATTRIB | (node.kind == NodeKind::Directory ? NameEvents | FAN_ONDIR : ContentEvents);
 }
 
-/// The bytes of a handle that identify the file.
-std::string
-keyOf(file_handle const& handle) {
-	auto key = std::string{reinterpret_cast<char const*>(&handle.handle_type), sizeof(handle.handle_type)};
-	return key.append(reinterpret_cast<char const*>(handle.f_handle), handle.handle_bytes);
+/// The bytes of a handle that identify the file: its type, and what follows that. They are not copied.
+std::string_view
+keyOf(file_handle const& handle) noexcept {
+	static_assert(offsetof(file_handle, f_handle) == offsetof(file_handle, handle_type) + sizeof(handle.handle_type));
+
+	return {reinterpret_cast<char const*>(&handle) + offsetof(file_handle, handle_type),
+			sizeof(handle.handle_type) + handle.handle_bytes};
 }
 
-/// The key of a node's file, or an empty one if the file system has no handles.
-std::string
-keyOf(INode const& node) {
-	alignas(file_handle) char space[sizeof(file_handle) + MAX_HANDLE_SZ];
-	auto* const handle = new (space) file_handle;
-	handle->handle_bytes = MAX_HANDLE_SZ;
-	int mountId = 0;
-	return name_to_handle_at(fdOf(node), "", handle, &mountId, AT_EMPTY_PATH) == 0 ? keyOf(*handle) : std::string{};
-}
+/// The handle of a node's file.
+struct NodeHandle {
+	explicit NodeHandle(INode const& node) noexcept {
+		auto* const handle = new (_space) file_handle;
+		handle->handle_bytes = MAX_HANDLE_SZ;
+		int mountId = 0;
+		if (name_to_handle_at(fdOf(node), "", handle, &mountId, AT_EMPTY_PATH) == 0) {
+			_key = keyOf(*handle);
+		}
+	}
 
-/// What an event is about: a file, and a directory with a name in it. The kernel sends either or both.
+	NodeHandle(NodeHandle const&) = delete;
+	NodeHandle& operator= (NodeHandle const&) = delete;
+
+	/// Empty if the file system has no handles.
+	std::string_view key() const noexcept { return _key; }
+
+private:
+	alignas(file_handle) char	_space[sizeof(file_handle) + MAX_HANDLE_SZ];
+	std::string_view			_key{};  //!< Of the bytes above
+};
+
+/// What an event is about: a file, and a directory with a name in it. The kernel sends either or both. These are views
+/// into the event.
 struct Subject {
-	Subject(char const* start, fanotify_event_metadata const& event) {
+	Subject(char const* start, fanotify_event_metadata const& event) noexcept {
 		for (auto at = static_cast<size_t>(event.metadata_len); at + sizeof(fanotify_event_info_fid) <= event.event_len;) {
 			auto const& info = *reinterpret_cast<fanotify_event_info_fid const*>(start + at);
 			auto const& handle = *reinterpret_cast<file_handle const*>(info.handle);
@@ -670,9 +688,9 @@ struct Subject {
 		}
 	}
 
-	std::string	file{};
-	std::string	directory{};
-	StringView	name{};
+	std::string_view	file{};
+	std::string_view	directory{};
+	StringView			name{};
 };
 
 }  // anonymous namespace
@@ -689,15 +707,16 @@ HostFS::watch(INode const& node) {
 		_watches = std::make_unique<Watches>(mv(queue));
 	}
 
-	auto const key = keyOf(node);
-	if (key.empty()) {
+	auto const handle = NodeHandle{node};
+	if (handle.key().empty()) {
 		return makeErrno("watch: file handle");
 	}
 
-	_watches->fileIds.insert_or_assign(key, node.fileId);  // First, as events can come at once
+	// First, as events can come at once
+	auto const known = _watches->fileIds.insert_or_assign(std::string{handle.key()}, node.fileId).first;
 	if (fanotify_mark(_watches->events.fd, FAN_MARK_ADD, eventsOf(node), AT_FDCWD, PathOf{fdOf(node)}.value) != 0) {
 		auto const reason = errno;
-		_watches->fileIds.erase(key);
+		_watches->fileIds.erase(known);
 		errno = reason;
 		return makeErrno("watch");
 	}
@@ -709,7 +728,11 @@ HostFS::watch(INode const& node) {
 void
 HostFS::unwatch(INode const& node) noexcept {
 	if (_watches) {
-		_watches->fileIds.erase(keyOf(node));  // Events that wait in the queue are ignored from now on
+		// This is how files are closed, so it has to work without memory
+		auto const known = _watches->fileIds.find(NodeHandle{node}.key());
+		if (known != _watches->fileIds.end()) {
+			_watches->fileIds.erase(known);  // Events that wait in the queue are ignored from now on
+		}
 		fanotify_mark(_watches->events.fd, FAN_MARK_REMOVE, eventsOf(node), AT_FDCWD, PathOf{fdOf(node)}.value);
 	}
 }
@@ -721,7 +744,7 @@ HostFS::takeChanges(ChangeVisitor const& visitor) {
 		return;
 	}
 
-	auto const report = [&](ChangeKind kind, std::string const& key, StringView name) {
+	auto const report = [&](ChangeKind kind, std::string_view key, StringView name) {
 		auto const known = _watches->fileIds.find(key);
 		if (known != _watches->fileIds.end()) {
 			visitor(kind, known->second, name);
