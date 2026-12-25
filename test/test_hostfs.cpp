@@ -362,6 +362,27 @@ TEST_F(HostFsTest, sharedContentOutlivesTheFile) {
 	EXPECT_EQ(descriptors - 1, openDescriptors());
 }
 
+TEST_F(HostFsTest, sharedContentTellsItsDescriptor) {
+	put("notes", "hello");
+	auto maybeFile = vfs->open(me, idOf("notes"), Permissions::READ);
+	ASSERT_TRUE(maybeFile.isOk());
+	auto const content = (*maybeFile).share(Permissions::READ);
+	ASSERT_TRUE(content.isOk());
+
+	char buffer[3];
+	ASSERT_EQ(3, ::pread((*content)->descriptor(), buffer, sizeof(buffer), 2));
+	EXPECT_EQ("llo", std::string(buffer, sizeof(buffer)));
+}
+
+TEST_F(HostFsTest, contentOfOtherDriversHasNoDescriptor) {
+	struct Content final : public SharedContent {
+		kasofs::Result<size_type> read(size_type, MutableMemoryView) override { return Ok(size_type{0}); }
+		kasofs::Result<size_type> write(size_type, MemoryView) override { return Ok(size_type{0}); }
+		kasofs::Result<void> sync() override { return Ok(); }
+	};
+	EXPECT_EQ(-1, Content{}.descriptor());
+}
+
 TEST_F(HostFsTest, sharingNeedsTheModeOfTheFile) {
 	put("notes", "hello");
 	auto reader = vfs->open(me, idOf("notes"), Permissions::READ);

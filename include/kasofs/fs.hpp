@@ -59,6 +59,12 @@ struct SharedContent {
 	 * than wanted means the end of the data or a full pipe: a read of the rest tells which.
 	 */
 	virtual auto splice(size_type offset, size_type count, int pipe) -> Result<Solace::Optional<size_type>>;
+
+	/**
+	 * Descriptor of the file of the host that has the data, at the same offsets, for those who hand operations to the
+	 * kernel themselves, as with io_uring. It is valid as long as this object is. By default -1: there is none.
+	 */
+	virtual int descriptor() const noexcept { return -1; }
 };
 
 

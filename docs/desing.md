@@ -36,7 +36,9 @@ twice the size of the data, as the blocks of small files get room to grow furthe
 A read or a write can take long. A driver that implements `share` lets other threads do it: a `SharedContent` refers to
 nothing but the content, so it stays usable when the file is closed or the VFS is gone. Its `splice` puts data into a
 pipe without copying it, if the driver supports that, so that a server can send it on. `HostFS` does. `readAtOnce` reads
-what needs no waiting, so a caller can avoid the other thread for it. Everything else belongs to the thread of the VFS.
+what needs no waiting, so a caller can avoid the other thread for it. `descriptor` is the file of the host with the
+data, if there is one, for a caller that hands reads and writes to the kernel itself, as with io_uring. Everything else
+belongs to the thread of the VFS.
 
 ## Mounted trees
 

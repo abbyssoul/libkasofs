@@ -286,6 +286,8 @@ struct HostContent final : public SharedContent {
 	kasofs::Result<Optional<size_type>>
 	splice(size_type offset, size_type count, int pipe) override { return spliceFrom(_file.fd, offset, count, pipe); }
 
+	int descriptor() const noexcept override { return _file.fd; }
+
 private:
 	Descriptor	_file;
 };
