@@ -16,6 +16,7 @@
 
 #include "kasofs/treeFilesystem.hpp"
 
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -39,9 +40,20 @@ namespace kasofs {
  */
 struct HostFS final : public TreeFilesystem {
 
-	/// Serve an existing directory. If the path is a symbolic link, it is followed once, now.
+	/**
+	 * Closes a descriptor when it likes, on any thread. It must take the descriptor in any case, and not throw. It can be
+	 * called on each thread that uses the files, for as long as the driver or content shared by it exists.
+	 */
+	using Closer = std::function<void(int descriptor)>;
+
+	/**
+	 * Serve an existing directory. If the path is a symbolic link, it is followed once, now.
+	 * @param closer Gets what can take long to close, if there is one: when nobody uses a removed file any more, the host
+	 * frees its space, which can wait for the disk, and what was written can have to be sent somewhere. Without a closer,
+	 * whoever is the last to use a file waits for that.
+	 */
 	static Result<std::unique_ptr<HostFS>>
-	make(Solace::StringView path);
+	make(Solace::StringView path, Closer closer = {});
 
 	~HostFS() override;
 
@@ -62,6 +74,7 @@ struct HostFS final : public TreeFilesystem {
 	Result<void> remove(INode const& dir, Solace::StringView name) override;
 	Result<void> rename(INode const& fromDir, Solace::StringView from, INode const& toDir, Solace::StringView to,
 						bool replaces) override;
+	Result<std::unique_ptr<TreeTask>> prepare(TreeRequest const& request) override;
 	Result<void> setAttributes(INode const& node, INode const& wanted) override;
 	Result<void> readDirectory(INode const& dir, Solace::uint64 offset, EntryDetail detail,
 							   EntryVisitor const& visitor) override;
@@ -95,11 +108,12 @@ struct HostFS final : public TreeFilesystem {
 private:
 	struct Watches;
 
-	HostFS(int rootFd, Solace::uint64 device, Solace::uint32 uid) noexcept;
+	HostFS(int rootFd, Solace::uint64 device, Solace::uint32 uid, std::shared_ptr<Closer const> closer) noexcept;
 
 	int				_root;
 	Solace::uint64	_device;  //!< Inode numbers are unique on one device only: nothing on another one is served
 	Solace::uint32	_uid;
+	std::shared_ptr<Closer const>	_closer;  //!< Shared with the content of files, which can outlive this. Or null
 	std::unique_ptr<Watches>	_watches;  //!< Made when the first file is watched
 	/// Content of the open files that were shared. It has the descriptor of the file from then on.
 	std::unordered_map<OpenFID, std::shared_ptr<SharedContent>>	_shared;

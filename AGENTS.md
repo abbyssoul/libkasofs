@@ -30,5 +30,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
 - Node ids are an index slot and a generation. Slots are never erased or shifted: that once broke every later node id.
   The slot of a destroyed node is used again with a new generation, so ids are never reused. Compare whole ids, not the
   index alone. libapsio builds `qid.path` from them, and fids keep only ids: see docs/desing.md.
+- Closing a file can wait for the disk: the last descriptor of a removed file frees its blocks, and that is often the
+  `O_PATH` one of the node. It stalled a server with a slow disk even when all other calls were on threads. Close
+  through `closeWith`, see `HostFS::Closer`, and do not add a plain `close` to code of the server's thread.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

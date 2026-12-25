@@ -73,8 +73,8 @@ struct HostFsTest : public ::testing::Test {
 		fs::remove_all(base, ignored);
 	}
 
-	void mountDisk() {
-		auto maybeDriver = HostFS::make(view(disk.string()));
+	void mountDisk(HostFS::Closer closer = {}) {
+		auto maybeDriver = HostFS::make(view(disk.string()), mv(closer));
 		ASSERT_TRUE(maybeDriver.isOk());
 		auto const maybeId = vfs->registerFilesystem(maybeDriver.moveResult());
 		ASSERT_TRUE(maybeId.isOk());
@@ -987,6 +987,155 @@ TEST_F(HostFsTest, namesCanBeAsLongAsTheSystemAllows) {
 	EXPECT_TRUE(fs::is_empty(disk));
 }
 
+/// Do what can take long on another thread, as a server would, and then finish it here.
+template <typename T>
+static kasofs::Result<T>
+runElsewhere(Vfs::Operation<T>&& operation) {
+	EXPECT_FALSE(operation.isDone());
+	std::thread{[&operation]() noexcept { operation.run(); }}.join();
+	return mv(operation).finish();
+}
+
+TEST_F(HostFsTest, operationsCanRunOnOtherThreads) {
+	auto maybeFile = runElsewhere(vfs->beginCreateFile(root, "file", me, FilePermissions{0640}, ReadWrite));
+	ASSERT_TRUE(maybeFile.isOk());
+	ASSERT_TRUE(write(*maybeFile, "text").isOk());
+	EXPECT_EQ("text", get("file"));
+	EXPECT_EQ(idOf("file"), (*maybeFile).nodeId());
+
+	auto const maybeDir = runElsewhere(vfs->beginCreateDirectory(root, "dir", me, FilePermissions{0750}));
+	ASSERT_TRUE(maybeDir.isOk());
+	EXPECT_EQ(idOf("dir"), *maybeDir);
+	EXPECT_EQ(root, *vfs->parentOf(*maybeDir));
+
+	auto const maybeLink = runElsewhere(vfs->beginCreateSymlink(root, "symlink", "file", me));
+	ASSERT_TRUE(maybeLink.isOk());
+	EXPECT_EQ("file", fs::read_symlink(disk / "symlink").string());
+
+	auto const fileId = idOf("file");
+	EXPECT_TRUE(runElsewhere(vfs->beginLink(me, "second", root, fileId)).isOk());
+	EXPECT_EQ(fileId, idOf("second"));
+
+	auto const link = *vfs->lookup(root, "second");
+	EXPECT_TRUE(runElsewhere(vfs->beginRename(me, root, "second", *maybeDir, "third")).isOk());
+	EXPECT_EQ("text", get("dir/third"));
+	auto const moved = vfs->entryByLink(*maybeDir, link.linkId);  // Others who hold on to it find its new name
+	ASSERT_TRUE(moved.isSome());
+	EXPECT_TRUE((*moved).name.equals("third"));
+
+	EXPECT_TRUE(runElsewhere(vfs->beginUnlink(me, *maybeDir, "third")).isOk());
+	EXPECT_FALSE(fs::exists(disk / "dir/third"));
+
+	auto maybeSame = runElsewhere(vfs->beginOpen(me, fileId, Permissions::READ));
+	ASSERT_TRUE(maybeSame.isOk());
+	EXPECT_EQ("text", read(*maybeSame));
+	auto maybeEmpty = runElsewhere(vfs->beginOpen(me, fileId, Permissions::READ, true));
+	ASSERT_TRUE(maybeEmpty.isOk());
+	EXPECT_EQ("", read(*maybeEmpty));
+	EXPECT_EQ("", get("file"));
+}
+
+TEST_F(HostFsTest, operationsOnOtherThreadsReportErrors) {
+	put("file", "text");
+	fs::create_directory(disk / "dir");
+	put("dir/inside", "");
+	auto const isError = [](auto&& result, int error) { return !result && result.getError().value() == error; };
+
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginCreateFile(root, "file", me, FilePermissions{0640}, ReadWrite)), EEXIST));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginCreateDirectory(root, "dir", me, FilePermissions{0750})), EEXIST));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginCreateSymlink(root, "file", "target", me)), EEXIST));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginLink(me, "dir", root, idOf("file"))), EEXIST));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginRename(me, root, "file", root, "dir")), EEXIST));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginUnlink(me, root, "missing")), ENOENT));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginUnlink(me, root, "dir")), ENOTEMPTY));
+	EXPECT_TRUE(isError(runElsewhere(vfs->beginOpen(me, idOf("dir"), ReadWrite)), EISDIR));
+
+	// What can be checked needs no other thread
+	for (auto const name : {StringView{""}, StringView{".."}, StringView{"a/b"}}) {
+		auto operation = vfs->beginCreateFile(root, name, me, FilePermissions{0640}, ReadWrite);
+		EXPECT_TRUE(operation.isDone());
+		EXPECT_TRUE(isError(mv(operation).finish(), EINVAL));
+	}
+	auto notMine = vfs->beginUnlink(other, root, "file");
+	EXPECT_TRUE(notMine.isDone());
+	EXPECT_TRUE(isError(mv(notMine).finish(), EPERM));
+	auto missing = vfs->beginRename(me, root, "missing", root, "new");
+	EXPECT_TRUE(missing.isDone());
+	EXPECT_TRUE(isError(mv(missing).finish(), ENOENT));
+	EXPECT_EQ("text", get("file"));
+}
+
+TEST_F(HostFsTest, nothingHappensBeforeAnOperationRuns) {
+	{
+		auto operation = vfs->beginCreateFile(root, "file", me, FilePermissions{0640}, ReadWrite);
+		EXPECT_FALSE(operation.isDone());
+	}
+	EXPECT_FALSE(fs::exists(disk / "file"));
+}
+
+TEST_F(HostFsTest, unfinishedOperationsGiveBackWhatTheyMade) {
+	auto const before = openDescriptors();
+	{
+		auto file = vfs->beginCreateFile(root, "file", me, FilePermissions{0640}, ReadWrite);
+		auto directory = vfs->beginCreateDirectory(root, "dir", me, FilePermissions{0750});
+		file.run();
+		directory.run();
+		EXPECT_LT(before, openDescriptors());
+		EXPECT_TRUE(fs::exists(disk / "file"));
+	}
+	EXPECT_EQ(before, openDescriptors());
+
+	auto late = vfs->beginUnlink(me, root, "file");
+	vfs = std::make_unique<Vfs>(me);  // An operation does not need it to run, or to go away
+	late.run();
+	EXPECT_FALSE(fs::exists(disk / "file"));
+}
+
+TEST_F(HostFsTest, nodesCanGoWhileAnOperationRuns) {
+	fs::create_directory(disk / "dir");
+	put("dir/file", "text");
+	auto const dir = idOf("dir");
+	auto const file = idOf("file", dir);
+	auto creation = vfs->beginCreateFile(dir, "new", me, FilePermissions{0640}, ReadWrite);
+	auto renaming = vfs->beginRename(me, dir, "file", dir, "renamed");
+	auto opening = vfs->beginOpen(me, file, Permissions::READ);
+	for (auto i = 0; i < 200; ++i) {  // More than are kept while nothing uses them
+		auto const name = std::to_string(i);
+		put(name.c_str(), "");
+		idOf(view(name));
+	}
+	ASSERT_FALSE(vfs->nodeById(dir).isSome());
+
+	opening.run();
+	EXPECT_TRUE(mv(opening).finish().isError());
+	renaming.run();
+	EXPECT_TRUE(mv(renaming).finish().isOk());
+	EXPECT_EQ("text", get("dir/renamed"));
+	auto const before = openDescriptors();
+	creation.run();
+	EXPECT_TRUE(mv(creation).finish().isError());
+	EXPECT_EQ(before - 1, openDescriptors());  // It had one of the directory
+}
+
+TEST_F(HostFsTest, operationsInMemoryAreDoneAtOnce) {
+	auto directory = vfs->beginCreateDirectory(vfs->rootId(), "dir", me, FilePermissions{0750});
+	EXPECT_TRUE(directory.isDone());
+	EXPECT_TRUE(mv(directory).finish().isOk());
+
+	auto renaming = vfs->beginRename(me, vfs->rootId(), "dir", vfs->rootId(), "new");
+	EXPECT_TRUE(renaming.isDone());
+	EXPECT_TRUE(mv(renaming).finish().isOk());
+
+	auto opening = vfs->beginOpen(me, idOf("new", vfs->rootId()), Permissions::READ);
+	EXPECT_TRUE(opening.isDone());
+	EXPECT_TRUE(mv(opening).finish().isOk());
+
+	auto removal = vfs->beginUnlink(me, vfs->rootId(), "new");
+	EXPECT_TRUE(removal.isDone());
+	EXPECT_TRUE(mv(removal).finish().isOk());
+	EXPECT_FALSE(vfs->lookup(vfs->rootId(), "new").isSome());
+}
+
 TEST_F(HostFsTest, contentIsSharedOnce) {
 	put("notes", "text");
 	auto const before = openDescriptors();
@@ -1039,6 +1188,62 @@ TEST_F(HostFsTest, needsADirectory) {
 	EXPECT_TRUE(HostFS::make(view((disk / "notes").string())).isError());
 	EXPECT_TRUE(HostFS::make(view((disk / "missing").string())).isError());
 }
+
+/// To close them can wait for the disk, which the thread of the VFS should not do
+TEST_F(HostFsTest, theCloserGetsFilesThatAreGoneOrWereWritten) {
+	auto closing = std::vector<ino_t>{};
+	auto const closer = [&closing](int file) {
+		struct stat stats;
+		EXPECT_EQ(0, fstat(file, &stats));
+		closing.push_back(stats.st_ino);
+		::close(file);
+	};
+	vfs = std::make_unique<Vfs>(me);
+	mountDisk(closer);
+	auto const before = openDescriptors();
+	for (auto const* name : {"kept", "written", "gone", "shared"}) {
+		put(name, "text");
+	}
+	auto const inodeOf = [&](char const* name) {
+		struct stat stats;
+		EXPECT_EQ(0, stat((disk / name).c_str(), &stats));
+		return stats.st_ino;
+	};
+	auto const written = inodeOf("written");
+	auto const gone = inodeOf("gone");
+	auto const shared = inodeOf("shared");
+
+	ASSERT_TRUE(vfs->open(me, idOf("kept"), Permissions::READ).isOk());  // And closed
+	EXPECT_TRUE(closing.empty());
+	ASSERT_TRUE(vfs->open(me, idOf("written"), Permissions::WRITE).isOk());
+	EXPECT_EQ(std::vector<ino_t>{written}, closing);
+
+	closing.clear();
+	{
+		auto const file = vfs->open(me, idOf("gone"), Permissions::READ);
+		ASSERT_TRUE(file.isOk());
+		ASSERT_TRUE(vfs->unlink(me, root, "gone").isOk());
+		EXPECT_TRUE(closing.empty());
+	}
+	EXPECT_EQ(std::vector<ino_t>{gone}, closing);
+
+	auto content = std::shared_ptr<SharedContent>{};
+	{
+		auto file = vfs->open(me, idOf("shared"), Permissions::READ);
+		ASSERT_TRUE(file.isOk());
+		content = (*file).share(Permissions::READ).moveResult();
+		ASSERT_TRUE(vfs->unlink(me, root, "shared").isOk());
+	}
+	EXPECT_EQ(0, std::count(closing.begin(), closing.end(), shared));  // It is still in use
+	vfs.reset();
+	EXPECT_EQ(2, std::count(closing.begin(), closing.end(), gone));  // The file, and its node, which is kept for a while
+	EXPECT_EQ(1, std::count(closing.begin(), closing.end(), shared));
+	content.reset();  // It can outlive the driver
+	EXPECT_EQ(2, std::count(closing.begin(), closing.end(), shared));
+	EXPECT_EQ(4U, closing.size());
+	EXPECT_GE(before, openDescriptors());
+}
+
 
 TEST_F(HostFsTest, theVfsCanBeMoved) {
 	put("notes", "text");
@@ -1202,6 +1407,30 @@ TEST_F(HostFsChangesTest, reportsOwnChangesOnceAndAtOnce) {
 	EXPECT_EQ((News{"file attributes", "root name file"}), Solace::exchange(news, {}));
 
 	EXPECT_EQ(News{}, take());  // The kernel has reported all of it too
+}
+
+
+TEST_F(HostFsChangesTest, reportsOperationsOfOtherThreadsWhenTheyFinish) {
+	SKIP_WITHOUT_FANOTIFY();
+	watch("root", root);
+	auto creation = vfs->beginCreateFile(root, "file", me, FilePermissions{0644}, ReadWrite);
+	creation.run();
+	EXPECT_EQ(News{}, take());
+	auto maybeFile = mv(creation).finish();
+	ASSERT_TRUE(maybeFile.isOk());
+	EXPECT_EQ(News{"root name file"}, Solace::exchange(news, {}));
+	watch("file", (*maybeFile).nodeId());
+
+	auto opening = vfs->beginOpen(me, (*maybeFile).nodeId(), Permissions::READ, true);
+	opening.run();
+	ASSERT_TRUE(mv(opening).finish().isOk());
+	EXPECT_EQ(News{"file content"}, Solace::exchange(news, {}));
+
+	auto removal = vfs->beginUnlink(me, root, "file");
+	removal.run();
+	ASSERT_TRUE(mv(removal).finish().isOk());
+	EXPECT_EQ((News{"file attributes", "root name file"}), Solace::exchange(news, {}));
+	EXPECT_EQ(News{}, take());  // The process is the same, whatever the thread
 }
 
 

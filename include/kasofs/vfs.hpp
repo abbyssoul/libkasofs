@@ -28,7 +28,9 @@
 #include <solace/path.hpp>
 #include <solace/utils.hpp>  // mv, fwd
 
+#include <functional>
 #include <memory>  // std::unique_ptr
+#include <optional>
 #include <vector>
 #include <unordered_map>
 
@@ -56,7 +58,7 @@ namespace kasofs {
  * have any number of links. A name can not be empty, "." or "..", nor have a '/' or a NUL in it.
  *
  * Lifetime: open files and enumerators refer to the VFS. It must outlive them, and must not be moved while there are any.
- * Threads: a VFS and its files are not synchronized.
+ * Threads: a VFS and its files are not synchronized. For what can wait for a disk, @see Operation and File::share.
  *
  * ```
  * /// VFS level opeartions
@@ -132,6 +134,48 @@ struct Vfs {
 
 		Vfs*		_vfs{nullptr};
 		INode::Id	_id{0, 0};
+	};
+
+	/**
+	 * An operation that can wait for a disk, in parts, so that others need not wait too. The functions named begin…
+	 * make it, and check what can be checked. Then run does it, on any thread, and finish has the outcome.
+	 *
+	 * One of a node in memory is done from the start. An operation can be destroyed at any time, also after the VFS.
+	 * Without finish the VFS does not know what was done: watchers are not told.
+	 */
+	template <typename T>
+	struct Operation {
+		using Finish = std::function<Result<T>(Result<TreeTask::Made>&&)>;
+
+		explicit Operation(Result<T>&& outcome)
+			: _outcome{Solace::mv(outcome)}
+		{}
+
+		Operation(std::unique_ptr<TreeTask>&& task, Finish&& finish) noexcept
+			: _task{Solace::mv(task)}
+			, _finish{Solace::mv(finish)}
+		{}
+
+		/// Whether there is nothing to run.
+		bool isDone() const noexcept { return !_task; }
+
+		/// Do what can take long. The names that the operation was begun with have to be valid until it is finished.
+		void run() noexcept {
+			if (_task) {
+				_task->run();
+			}
+		}
+
+		/// Take the outcome, once, after run. The thread has to be that of the VFS, which must not have been moved.
+		Result<T> finish() && {
+			auto const task = Solace::mv(_task);
+			return task ? _finish(task->take()) : Solace::mv(*_outcome);
+		}
+
+	private:
+		std::optional<Result<T>>	_outcome{};
+		std::unique_ptr<TreeTask>	_task{};
+		Finish						_finish{};
 	};
 
 	/// Keeps a node watched, @see watch. The VFS must outlive it, and must not be moved while there is one.
@@ -551,6 +595,39 @@ public:
 	Result<File>
 	open(User user, INode::Id fid, Permissions op);
 
+	/////////////////////////////////////////////////////////////
+	/// Operations in parts, @see Operation
+	/////////////////////////////////////////////////////////////
+
+	/// @see createFile
+	Operation<File>
+	beginCreateFile(INode::Id where, Solace::StringView name, User user, FilePermissions perms, Permissions op);
+
+	/// @see createDirectory
+	Operation<INode::Id>
+	beginCreateDirectory(INode::Id where, Solace::StringView name, User user, FilePermissions perms);
+
+	/// @see createSymlink
+	Operation<INode::Id>
+	beginCreateSymlink(INode::Id where, Solace::StringView name, Solace::StringView target, User user);
+
+	/// @see open. @param truncates Whether to remove the content first. That needs permission to write.
+	Operation<File>
+	beginOpen(User user, INode::Id fid, Permissions op, bool truncates = false);
+
+	/// @see link
+	Operation<void>
+	beginLink(User user, Solace::StringView name, INode::Id from, INode::Id to);
+
+	/// @see unlink
+	Operation<void>
+	beginUnlink(User user, INode::Id from, Solace::StringView name);
+
+	/// Rename in a directory, @see rename, or move to another one, @see move.
+	Operation<void>
+	beginRename(User user, INode::Id fromDir, Solace::StringView from, INode::Id toDir, Solace::StringView to,
+				RenameMode mode = RenameMode::KeepExisting);
+
 protected:
 
 	/// An entry of a directory, and the node it leads to: none if that does not exist.
@@ -576,6 +653,39 @@ protected:
 	/// A directory with its driver, if the user can perform an operation on it. The driver is null if it is in memory.
 	Result<TreeDirectory>
 	treeOf(User user, INode::Id dir, Permissions op, Solace::StringLiteral tag) const;
+
+	/// Whether an operation of a tree is done at once, or can be left to another thread.
+	enum class Pace : Solace::byte { AtOnce, CanWait };
+
+	/// Do an operation of a tree, or get it ready. @param finish Gets what the driver has made. It returns the outcome.
+	template <typename T, typename F>
+	static Operation<T>
+	startInTree(TreeFilesystem& fs, TreeRequest const& request, Pace pace, F&& finish);
+
+	/// Take over a node that the driver has made for a name.
+	Result<Entry>
+	addToTree(TreeFilesystem& fs, INode::Id where, Solace::StringView name, INode&& node);
+
+	Operation<File>
+	createFileInTree(INode::Id where, Solace::StringView name, User user, FilePermissions perms, Permissions op,
+					 Pace pace);
+
+	/// Make a directory or a symbolic link.
+	Operation<INode::Id>
+	createNodeInTree(TreeRequest&& request, INode::Id where, User user, Pace pace);
+
+	Operation<File>
+	openInTree(User user, INode::Id id, Permissions op, bool truncates, Pace pace);
+
+	Operation<void>
+	linkInTree(User user, Solace::StringView name, INode::Id from, INode::Id to, Pace pace);
+
+	Operation<void>
+	unlinkInTree(User user, INode::Id from, Solace::StringView name, Pace pace);
+
+	Operation<void>
+	renameInTree(User user, INode::Id fromDir, Solace::StringView from, INode::Id toDir, Solace::StringView to,
+				 RenameMode mode, Pace pace);
 
 	/// Driver that serves the node.
 	Solace::Optional<Filesystem*>

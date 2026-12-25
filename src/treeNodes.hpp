@@ -84,9 +84,9 @@ struct TreeNodes {
 	Solace::Optional<INode::Id>
 	parentOf(INode::Id id) const noexcept;
 
-	/// Rename or move a file. Both directories have to be in the same tree.
-	Result<void>
-	rename(INode::Id fromDir, Solace::StringView from, INode::Id toDir, Solace::StringView to, bool replaces);
+	/// Note that the driver has renamed or moved a file. The link keeps its id.
+	void
+	renamed(LinkId link, INode::Id toDir, std::string&& newName);
 
 	/// Node of the file with a name in a directory, if there is one already. This makes none.
 	Solace::Optional<INode::Id>

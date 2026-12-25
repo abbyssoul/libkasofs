@@ -37,8 +37,10 @@ A read or a write can take long. A driver that implements `share` lets other thr
 nothing but the content, so it stays usable when the file is closed or the VFS is gone. Its `splice` puts data into a
 pipe without copying it, if the driver supports that, so that a server can send it on. `HostFS` does. `readAtOnce` reads
 what needs no waiting, so a caller can avoid the other thread for it. `descriptor` is the file of the host with the
-data, if there is one, for a caller that hands reads and writes to the kernel itself, as with io_uring. Everything else
-belongs to the thread of the VFS.
+data, if there is one, for a caller that hands reads and writes to the kernel itself, as with io_uring.
+
+To open, create, rename or remove a file can take long too, for example when the disk is busy with its journal. These
+come in parts, see [below](#operations-in-parts). Everything else belongs to the thread of the VFS.
 
 ## Mounted trees
 
@@ -65,6 +67,28 @@ step: something it has checked can be gone when it asks again. What the VFS does
 
 Files can be moved between directories of one tree with `Vfs::move`. Between trees, and between directories in memory,
 that is `EXDEV`.
+
+### Operations in parts
+
+`Vfs::beginOpen`, `beginCreateFile`, `beginRename` and the like return a `Vfs::Operation`, for what must not hold up the
+thread of the VFS:
+
+1. **Begin** checks the names, the nodes and the user, on the thread of the VFS. An error is known at once.
+2. **`run`** does it, on any thread. It uses a `TreeTask`, which the driver made with `TreeFilesystem::prepare`. That
+   refers to neither the driver nor the VFS: `HostFS` gives it descriptors of its own.
+3. **`finish`** is for the thread of the VFS again. It adds new nodes to the table, tells watchers, and has the outcome.
+
+- An operation can be destroyed at any time. What it made and nobody took is closed. Without `finish`, watchers are not
+  told, and a link that was renamed can not be found by its `LinkId` any more.
+- Others can use the tree between the parts. Everything they changed is an error of the operation, or its outcome is what
+  the disk made of both. If nothing holds the directory or the file until `finish`, that fails, although the disk was
+  changed: so hold them.
+- The names it was begun with have to stay until `finish`. One that the VFS returned does not: copy it.
+- Nodes in memory, and drivers without `prepare`, have nothing to wait for: `isDone` tells that it is done already.
+- `createFile`, `rename` and so on do the same at once, without a task.
+- **Closing** can wait as well: the disk frees a removed file when its last descriptor is closed. This is often that of the
+  node, and nobody knows in advance which one it is. So `HostFS::make` takes a function that gets the descriptors of files
+  that were removed or open for writing, to close them on another thread.
 
 ### News about changes
 

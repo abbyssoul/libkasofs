@@ -302,39 +302,21 @@ TreeNodes::parentOf(INode::Id id) const noexcept {
 }
 
 
-kasofs::Result<void>
-TreeNodes::rename(INode::Id fromDir, StringView from, INode::Id toDir, StringView to, bool replaces) {
-	auto maybeSource = find(fromDir, from);
-	if (!maybeSource) {
-		return maybeSource.moveError();
-	}
-
-	auto const source = (*maybeSource).entry;
-	auto const* const fromSlot = slotOf(fromDir);
-	auto const* const toSlot = slotOf(toDir);
-	if (!fromSlot || !toSlot) {
-		return makeError(GenericError::NOENT, "rename");
-	}
-	if (fromSlot->fs != toSlot->fs) {
-		return makeError(GenericError::XDEV, "rename");
-	}
-
-	auto newName = std::string{to.data(), to.size()};  // Allocates: nothing has changed yet
-	auto renamed = fromSlot->fs->rename(fromSlot->inode, from, toSlot->inode, to, replaces);
-	if (!renamed) {
-		return renamed;
+void
+TreeNodes::renamed(LinkId linkId, INode::Id toDir, std::string&& newName) {
+	auto const found = _links.find(linkId);
+	if (found == _links.end() || !slotOf(toDir)) {  // Nothing used them any more while the driver was at work
+		return;
 	}
 
 	// The link keeps its id, so that others who hold on to it find its new name
-	auto& link = _links.at(source.linkId);
+	auto& link = found->second;
 	link.dir = toDir;
-	link.name.swap(newName);
-	auto const* const slot = slotOf(source.nodeId);
+	link.name = mv(newName);
+	auto const* const slot = slotOf(link.node);
 	if (slot && slot->inode.kind == NodeKind::Directory) {
-		setParent(source.nodeId, toDir);
+		setParent(link.node, toDir);
 	}
-
-	return Ok();
 }
 
 

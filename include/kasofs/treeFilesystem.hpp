@@ -18,6 +18,7 @@
 #include "fs.hpp"
 
 #include <functional>
+#include <memory>  // std::unique_ptr
 
 
 namespace kasofs {
@@ -26,6 +27,51 @@ namespace kasofs {
 enum class EntryDetail : Solace::byte {
 	Kind,  //!< INode::kind and INode::fileId only: other attributes mean nothing
 	Attributes,  //!< All, as for a node
+};
+
+
+/// An operation of a tree on names, or to open a file. @see the functions of TreeFilesystem
+struct TreeRequest {
+	enum class Kind : Solace::byte {
+		CreateFile,
+		CreateDirectory,
+		CreateSymlink,
+		Open,
+		Link,
+		Remove,
+		Rename,
+	};
+
+	Kind				kind;
+	INode				node;  //!< The directory that has the name. For Open, it is the file itself
+	Solace::StringView	name{};
+	INode				otherNode{0, User{0, 0}, FilePermissions{0}};  //!< Target of a link, or the directory to move to
+	Solace::StringView	otherName{};  //!< Target of a symbolic link, or the new name
+	FilePermissions		permissions{0};
+	Permissions			mode{0};
+	bool				truncates{false};  //!< Open: remove the content first, which needs permission to write
+	bool				replaces{false};  //!< Rename
+};
+
+
+/**
+ * An operation of a tree that waits for the disk, for another thread to do. It refers to nothing of its driver, so it can
+ * be destroyed at any time, and gives back what it has made then.
+ */
+struct TreeTask {
+	/// What an operation made: a node, an open file, both, or nothing.
+	struct Made {
+		INode				node{0, User{0, 0}, FilePermissions{0}};
+		Filesystem::OpenFID	fid{0};
+	};
+
+	virtual ~TreeTask();
+
+	/// Do it. This can be called on any thread, once.
+	virtual void run() noexcept = 0;
+
+	/// The outcome, after run. What was made belongs to the caller then, as if the driver had returned it.
+	virtual auto take() -> Result<Made> = 0;
 };
 
 
@@ -106,6 +152,14 @@ struct TreeFilesystem : public Filesystem {
 	/// Rename or move, as rename(2) does. @param replaces Whether an existing target is replaced or an error.
 	virtual auto rename(INode const& fromDir, Solace::StringView from, INode const& toDir, Solace::StringView to,
 						bool replaces) -> Result<void> = 0;
+
+	/**
+	 * Get an operation ready for another thread, as the disk can take long. The VFS has checked that the user may ask for
+	 * it. By default there is none, and the VFS calls the function above that does it. A driver that has no disk to wait
+	 * for is faster that way.
+	 * @param request Its names have to stay valid until the task has run.
+	 */
+	virtual auto prepare(TreeRequest const& request) -> Result<std::unique_ptr<TreeTask>>;
 
 	/// Set the permissions and times of a node to those of 'wanted' that differ. Another owner is an error.
 	virtual auto setAttributes(INode const& node, INode const& wanted) -> Result<void> = 0;
