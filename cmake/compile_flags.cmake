@@ -110,7 +110,7 @@ endif (WITH_VTABLE_VERIFY)
 # ---------------------------------
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -Ofast -D NDEBUG")
 
-if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND NOT "MINGW")
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND NOT MINGW)
     # Gold linker is deprecated and no longer shipped by recent binutils: use it only when available.
     find_program(GOLD_LINKER ld.gold)
     if(GOLD_LINKER)

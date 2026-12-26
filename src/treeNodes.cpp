@@ -175,7 +175,9 @@ TreeNodes::linkTo(INode::Id id, INode::Id dir, StringView name) {
 		links.erase(links.begin());
 	}
 
-	links.reserve(links.size() + 1);
+	if (links.size() == links.capacity()) {
+		links.reserve(std::min(MaxLinks, std::max<size_t>(4, links.capacity() * 2)));
+	}
 	auto const linkId = _nextLinkId++;
 	_links.emplace(linkId, Link{id, dir, std::string{name.data(), name.size()}});
 	links.push_back(linkId);
@@ -492,7 +494,10 @@ TreeNodes::destroy(INode::Id id) noexcept {
 	_size -= 1;
 
 	auto const nextGen = slot.gen + 1;
+	auto links = mv(slot.links);
+	links.clear();
 	slot = Slot{};
+	slot.links = mv(links);
 	slot.gen = nextGen;
 	if (nextGen != std::numeric_limits<uint32>::max()) {  // Otherwise it is out of ids, and not used again
 		slot.nextFree = _firstFree;

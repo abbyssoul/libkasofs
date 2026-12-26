@@ -818,7 +818,7 @@ Vfs::storeNode(INode::Id id, INode inode) {
 
 	// Links are managed by the VFS: a copy of a node taken before a link changed must not restore its count.
 	inode.nLinks = existingNode.inode.nLinks;
-	existingNode.inode.swap(inode);
+	existingNode.inode = mv(inode);
 	return Ok();
 }
 

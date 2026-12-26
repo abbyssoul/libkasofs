@@ -89,42 +89,12 @@ public:
 	}
 
 
-	INode& swap(INode& rhs) noexcept {
-		using std::swap;
-
-		swap(fsTypeId, rhs.fsTypeId);
-		swap(nodeTypeId, rhs.nodeTypeId);
-		swap(kind, rhs.kind);
-
-		swap(owner, rhs.owner);
-		swap(permissions, rhs.permissions);
-
-		swap(version, rhs.version);
-
-		swap(atime, rhs.atime);
-		swap(mtime, rhs.mtime);
-		swap(atimeNsec, rhs.atimeNsec);
-		swap(mtimeNsec, rhs.mtimeNsec);
-
-		swap(vfsData, rhs.vfsData);
-		swap(dataSize, rhs.dataSize);
-		swap(fileId, rhs.fileId);
-
-		return *this;
-	}
-
 	/// Test if a given user can perform operation
 	constexpr bool userCan(User user, Permissions action) const noexcept {
 		return canUserPerformAction(owner, permissions, user, action);
 	}
 
 };
-
-
-inline
-void swap(INode& lhs, INode& rhs) noexcept {
-	lhs.swap(rhs);
-}
 
 }  // namespace kasofs
 #endif  // KASOFS_VINODE_HPP
