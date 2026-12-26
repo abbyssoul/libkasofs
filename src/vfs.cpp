@@ -110,26 +110,14 @@ EntriesEnumerator::EntriesEnumerator(Vfs& vfs, INode::Id dirId, Entries const& e
 
 namespace {
 
-/// A request without its node.
-TreeRequest
-requestOf(TreeRequest::Kind kind, StringView name) noexcept {
-	auto request = TreeRequest{kind, INode{0, User{0, 0}, FilePermissions{0}}};
-	request.name = name;
-	return request;
-}
-
 TreeRequest
 directoryRequest(StringView name, FilePermissions perms) noexcept {
-	auto request = requestOf(TreeRequest::Kind::CreateDirectory, name);
-	request.permissions = perms;
-	return request;
+	return {.kind = TreeRequest::Kind::CreateDirectory, .name = name, .permissions = perms};
 }
 
 TreeRequest
 symlinkRequest(StringView name, StringView target) noexcept {
-	auto request = requestOf(TreeRequest::Kind::CreateSymlink, name);
-	request.otherName = target;
-	return request;
+	return {.kind = TreeRequest::Kind::CreateSymlink, .name = name, .otherName = target};
 }
 
 /// Check a name for a new link: it must be possible to walk to it, and to it only.
@@ -299,8 +287,7 @@ Vfs::addObserver(ChangeObserver observer) {
 
 void
 Vfs::removeObserver(ObserverId id) {
-	auto const isIt = [id](auto const& observer) { return observer.first == id; };
-	_observers.erase(std::remove_if(_observers.begin(), _observers.end(), isIt), _observers.end());
+	std::erase_if(_observers, [id](auto const& observer) noexcept { return observer.first == id; });
 }
 
 
@@ -354,7 +341,7 @@ Vfs::unregisterFileSystem(VfsId fsId) {
 	}
 
 	// An open file keeps its node alive, so this finds the files in use too
-	auto const isInUse = std::any_of(_index.begin(), _index.end(), [fsId](INodeEntry const& entry) {
+	auto const isInUse = std::ranges::any_of(_index, [fsId](INodeEntry const& entry) noexcept {
 		return entry.isLive && entry.inode.fsTypeId == fsId;
 	});
 	if (isInUse || _trees->uses(fsId)) {
@@ -1208,23 +1195,24 @@ openNow(TreeFilesystem& fs, INode node, Permissions mode, bool truncates) {
 /// Have the driver do it on this thread.
 kasofs::Result<Made>
 performNow(TreeFilesystem& fs, TreeRequest const& request) {
+	using enum TreeRequest::Kind;
 	switch (request.kind) {
-	case TreeRequest::Kind::CreateFile: {
+	case CreateFile: {
 		auto made = fs.createFile(request.node, request.name, request.permissions, request.mode);
 		return made ? kasofs::Result<Made>{types::okTag, Made{(*made).node, (*made).fid}}
 					: kasofs::Result<Made>{made.moveError()};
 	}
-	case TreeRequest::Kind::CreateDirectory:
+	case CreateDirectory:
 		return nodeMade(fs.createDirectory(request.node, request.name, request.permissions));
-	case TreeRequest::Kind::CreateSymlink:
+	case CreateSymlink:
 		return nodeMade(fs.createSymlink(request.node, request.name, request.otherName));
-	case TreeRequest::Kind::Open:
+	case Open:
 		return openNow(fs, request.node, request.mode, request.truncates);
-	case TreeRequest::Kind::Link:
+	case Link:
 		return nothingMade(fs.link(request.node, request.name, request.otherNode));
-	case TreeRequest::Kind::Remove:
+	case Remove:
 		return nothingMade(fs.remove(request.node, request.name));
-	case TreeRequest::Kind::Rename:
+	case Rename:
 		return nothingMade(fs.rename(request.node, request.name, request.otherNode, request.otherName, request.replaces));
 	}
 
@@ -1302,11 +1290,14 @@ Vfs::createFileInTree(INode::Id where, StringView name, User user, FilePermissio
 		return failed<File>(nameCheck.moveError());
 	}
 
-	auto request = requestOf(TreeRequest::Kind::CreateFile, name);
 	auto* const fs = (*maybeTree).fs;
-	request.node = (*maybeTree).node;
-	request.permissions = perms;
-	request.mode = op;
+	auto const request = TreeRequest{
+		.kind = TreeRequest::Kind::CreateFile,
+		.node = (*maybeTree).node,
+		.name = name,
+		.permissions = perms,
+		.mode = op,
+	};
 	return startInTree<File>(*fs, request, pace,
 							  [this, fs, where, name, op](kasofs::Result<Made>&& made) -> kasofs::Result<File> {
 		if (!made) {
@@ -1367,10 +1358,12 @@ Vfs::openInTree(User user, INode::Id id, Permissions op, bool truncates, Pace pa
 	}
 
 	auto* const fs = _trees->fsOf(id);
-	auto request = requestOf(TreeRequest::Kind::Open, {});
-	request.node = *maybeNode;
-	request.mode = op;
-	request.truncates = truncates;
+	auto const request = TreeRequest{
+		.kind = TreeRequest::Kind::Open,
+		.node = *maybeNode,
+		.mode = op,
+		.truncates = truncates,
+	};
 	return startInTree<File>(*fs, request, pace,
 							  [this, fs, id, op, truncates](kasofs::Result<Made>&& made) -> kasofs::Result<File> {
 		if (truncates) {  // Also if it failed: that can have been after the content was removed
@@ -1413,9 +1406,12 @@ Vfs::linkInTree(User user, StringView name, INode::Id from, INode::Id to, Pace p
 		return failed<void>(makeError(GenericError::XDEV, "link"));
 	}
 
-	auto request = requestOf(TreeRequest::Kind::Link, name);
-	request.node = (*maybeTree).node;
-	request.otherNode = *target;
+	auto const request = TreeRequest{
+		.kind = TreeRequest::Kind::Link,
+		.node = (*maybeTree).node,
+		.name = name,
+		.otherNode = *target,
+	};
 	return startInTree<void>(*(*maybeTree).fs, request, pace,
 							  [this, from, to, name](kasofs::Result<Made>&& made) -> kasofs::Result<void> {
 		if (!made) {
@@ -1440,8 +1436,11 @@ Vfs::unlinkInTree(User user, INode::Id from, StringView name, Pace pace) {
 	}
 
 	auto const removed = watchedIn(from, name);
-	auto request = requestOf(TreeRequest::Kind::Remove, name);
-	request.node = (*maybeTree).node;
+	auto const request = TreeRequest{
+		.kind = TreeRequest::Kind::Remove,
+		.node = (*maybeTree).node,
+		.name = name,
+	};
 	return startInTree<void>(*(*maybeTree).fs, request, pace,
 							  [this, from, name, removed](kasofs::Result<Made>&& made) -> kasofs::Result<void> {
 		if (!made) {
@@ -1487,11 +1486,14 @@ Vfs::renameInTree(User user, INode::Id fromDir, StringView from, INode::Id toDir
 		return failed<void>(makeError(GenericError::XDEV, "rename"));
 	}
 
-	auto request = requestOf(TreeRequest::Kind::Rename, from);
-	request.node = (*maybeSourceTree).node;
-	request.otherNode = (*maybeTargetTree).node;
-	request.otherName = to;
-	request.replaces = (mode == RenameMode::Replace);
+	auto const request = TreeRequest{
+		.kind = TreeRequest::Kind::Rename,
+		.node = (*maybeSourceTree).node,
+		.name = from,
+		.otherNode = (*maybeTargetTree).node,
+		.otherName = to,
+		.replaces = (mode == RenameMode::Replace),
+	};
 	auto finish = [this, fromDir, from, toDir, to, replaced, linkId = (*maybeSource).entry.linkId,
 				   newName = std::string{to.data(), to.size()}]
 				  (kasofs::Result<Made>&& made) mutable -> kasofs::Result<void> {
@@ -1549,7 +1551,7 @@ Vfs::beginOpen(User user, INode::Id id, Permissions op, bool truncates) {
 
 Vfs::Operation<void>
 Vfs::beginLink(User user, StringView name, INode::Id from, INode::Id to) {
-	return (!(from == to) && isInTree(from) && isInTree(to))
+	return (from != to && isInTree(from) && isInTree(to))
 			? linkInTree(user, name, from, to, Pace::CanWait)
 			: Operation<void>{link(user, name, from, to)};
 }

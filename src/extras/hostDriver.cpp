@@ -566,8 +566,9 @@ private:
 	Failure perform() {
 		auto const& dir = _request.node;
 		auto const name = _request.name;
+		using enum TreeRequest::Kind;
 		switch (_request.kind) {
-		case TreeRequest::Kind::CreateFile: {
+		case CreateFile: {
 			auto made = createFileIn(dir, name, _request.permissions, _request.mode, _device);
 			if (!made) {
 				return made.moveError();
@@ -575,17 +576,17 @@ private:
 			_madeFile.fd = static_cast<int>((*made).fid);
 			return keep((*made).node);
 		}
-		case TreeRequest::Kind::CreateDirectory:
+		case CreateDirectory:
 			return keep(createDirectoryIn(dir, name, _request.permissions, _device));
-		case TreeRequest::Kind::CreateSymlink:
+		case CreateSymlink:
 			return keep(createSymlinkIn(dir, name, _request.otherName, _device));
-		case TreeRequest::Kind::Open:
+		case Open:
 			return open();
-		case TreeRequest::Kind::Link:
+		case Link:
 			return failureOf(linkIn(dir, name, _request.otherNode));
-		case TreeRequest::Kind::Remove:
+		case Remove:
 			return failureOf(removeIn(dir, name));
-		case TreeRequest::Kind::Rename:
+		case Rename:
 			return failureOf(renameIn(dir, name, _request.otherNode, _request.otherName, _request.replaces));
 		}
 
@@ -736,11 +737,12 @@ HostFS::setAttributes(INode const& node, INode const& wanted) {
 		return Ok();
 	}
 
-	timespec times[2];
-	times[0].tv_sec = wanted.atime;
-	times[0].tv_nsec = isSameAccess ? UTIME_OMIT : static_cast<long>(wanted.atimeNsec);  // NOLINT(runtime/int)
-	times[1].tv_sec = wanted.mtime;
-	times[1].tv_nsec = isSameChange ? UTIME_OMIT : static_cast<long>(wanted.mtimeNsec);  // NOLINT(runtime/int)
+	timespec const times[2] = {
+		{.tv_sec = wanted.atime,
+		 .tv_nsec = isSameAccess ? UTIME_OMIT : static_cast<long>(wanted.atimeNsec)},  // NOLINT(runtime/int)
+		{.tv_sec = wanted.mtime,
+		 .tv_nsec = isSameChange ? UTIME_OMIT : static_cast<long>(wanted.mtimeNsec)},  // NOLINT(runtime/int)
+	};
 	auto const result = (now.kind == NodeKind::Symlink)
 			? utimensat(fdOf(node), "", times, AT_EMPTY_PATH)
 			: utimensat(AT_FDCWD, PathOf{fdOf(node)}.value, times, 0);
@@ -828,15 +830,14 @@ HostFS::space(INode const& node) {
 		return makeErrno("space");
 	}
 
-	auto space = Space{};
-	space.blockSize = stats.f_frsize;
-	space.blocks = stats.f_blocks;
-	space.freeBlocks = stats.f_bfree;
-	space.availableBlocks = stats.f_bavail;
-	space.files = stats.f_files;
-	space.freeFiles = stats.f_ffree;
-
-	return Ok(mv(space));
+	return Ok(Space{
+		.blockSize = stats.f_frsize,
+		.blocks = stats.f_blocks,
+		.freeBlocks = stats.f_bfree,
+		.availableBlocks = stats.f_bavail,
+		.files = stats.f_files,
+		.freeFiles = stats.f_ffree,
+	});
 }
 
 

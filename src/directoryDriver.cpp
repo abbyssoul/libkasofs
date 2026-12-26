@@ -10,7 +10,7 @@
 
 #include <solace/posixErrorDomain.hpp>
 
-#include <algorithm>  // std::find_if
+#include <algorithm>  // std::ranges::find_if
 
 
 using namespace kasofs;
@@ -206,7 +206,7 @@ DirFs::findIf(INode const& dirNode, Predicate&& predicate) const noexcept {
 		return none;
 
 	auto const& entries = it->second;
-	auto entryIt = std::find_if(entries.begin(), entries.end(), predicate);
+	auto const entryIt = std::ranges::find_if(entries, predicate);
 
 	return (entryIt == entries.end())
 			? none
@@ -216,13 +216,13 @@ DirFs::findIf(INode const& dirNode, Predicate&& predicate) const noexcept {
 
 Optional<Entry>
 DirFs::findEntry(INode const& dirNode, INode::Id nodeId) const noexcept {
-	return findIf(dirNode, [nodeId](Entries::value_type const& e) { return e.second.nodeId == nodeId; });
+	return findIf(dirNode, [nodeId](Entries::value_type const& e) noexcept { return e.second.nodeId == nodeId; });
 }
 
 
 Optional<Entry>
 DirFs::findLink(INode const& dirNode, LinkId linkId) const noexcept {
-	return findIf(dirNode, [linkId](Entries::value_type const& e) { return e.second.id == linkId; });
+	return findIf(dirNode, [linkId](Entries::value_type const& e) noexcept { return e.second.id == linkId; });
 }
 
 

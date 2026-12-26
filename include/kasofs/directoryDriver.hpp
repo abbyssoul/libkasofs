@@ -85,11 +85,6 @@ struct EntriesEnumerator {
 	using Iter = Entries::const_iterator;
 
 	struct Iterator {
-
-		bool operator!= (Iterator const& other) const noexcept {
-			return (_position != other._position);
-		}
-
 		bool operator== (Iterator const& other) const noexcept {
 			return (_position == other._position);
 		}

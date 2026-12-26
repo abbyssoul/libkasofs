@@ -43,7 +43,8 @@ struct TreeRequest {
 	};
 
 	Kind				kind;
-	INode				node;  //!< The directory that has the name. For Open, it is the file itself
+	/// The directory that has the name. For Open, it is the file itself.
+	INode				node{0, User{0, 0}, FilePermissions{0}};
 	Solace::StringView	name{};
 	INode				otherNode{0, User{0, 0}, FilePermissions{0}};  //!< Target of a link, or the directory to move to
 	Solace::StringView	otherName{};  //!< Target of a symbolic link, or the new name

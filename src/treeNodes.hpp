@@ -144,7 +144,7 @@ private:
 		VfsId			fsId;
 		Solace::uint64	fileId;
 
-		bool operator== (FileKey const& rhs) const noexcept { return fsId == rhs.fsId && fileId == rhs.fileId; }
+		constexpr bool operator== (FileKey const&) const noexcept = default;
 	};
 
 	struct HashFileKey {

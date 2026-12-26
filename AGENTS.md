@@ -4,7 +4,7 @@ libkasofs is the virtual file system served by libapsio, the reference 9P file s
 
 Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
 They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
-Apply them to library code, examples and tests. Keep changes local and keep the code buildable as C++17 through C++23.
+Apply them to library code, examples and tests. Keep changes local and require C++23 or newer.
 
 - Never allocate implicitly. Resource-owning types are move-only and are created by `make*` factories that take a
   `MemoryManager&` and return `Result<T, Error>`. Containers have a fixed capacity and never grow.
@@ -18,11 +18,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
 - Format with `.clang-format`: tabs, 120 columns, and the return type on its own line in top-level definitions.
 - Dependencies that are not released yet (libsolace) must be exported to the Conan cache first:
   `bash ci/export-deps.sh` (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts).
-- `make test` runs `conan install` only when `build/<type>/CMakeCache.txt` is missing. After changing a sibling
-  dependency, export it again (`conan export .` in its checkout) and delete that file, or the build keeps the old
-  package: this hid a libkasofs fix from libapsio's tests more than once. A new `CPPSTD` needs the same. Passing
-  `-DCMAKE_CXX_STANDARD` to CMake does nothing, as Conan's toolchain file sets it: a "C++23" run was C++17. Check with
-  `-std=` in the output of a verbose build.
+- After changing a sibling dependency, export it again (`conan export .` in its checkout).
+  Make refreshes the Conan graph on each build so changes to dependencies and `CPPSTD` take effect.
 - `noexcept` functions must not allocate, not even a `std::string` for a lookup: a failure ends the server for all its
   clients. `HostFS::unwatch` did, when a client disconnected. `test/test_hostfsAllocation.cpp` fails all allocations
   while a watch is released: extend it for other functions of this kind. Run such tests on tmpfs (`/dev/shm`): file

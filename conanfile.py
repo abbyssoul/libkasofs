@@ -43,15 +43,15 @@ class LibkasofsConan(ConanFile):
 
     @property
     def _min_cppstd(self):
-        return 17
+        return 23
 
     @property
     def _compilers_minimum_version(self):
         return {
-            "gcc": "8",
-            "clang": "7",
-            "apple-clang": "12",
-            "msvc": "192",
+            "gcc": "13",
+            "clang": "16",
+            "apple-clang": "15",
+            "msvc": "193",
         }
 
     @property

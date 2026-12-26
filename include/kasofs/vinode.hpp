@@ -50,18 +50,10 @@ struct INode {
 			, gen{g}
 		{}
 
-		constexpr Id(INode::Id const& rhs) noexcept
-			: index{rhs.index}
-			, gen{rhs.gen}
-		{}
+		constexpr Id(INode::Id const&) noexcept = default;
+		constexpr Id& operator= (INode::Id const&) noexcept = default;
 
-
-		Id& operator= (INode::Id const& rhs) noexcept {
-			index = rhs.index;
-			gen = rhs.gen;
-
-			return *this;
-		}
+		constexpr bool operator== (Id const&) const noexcept = default;
 	};
 
 
@@ -128,11 +120,6 @@ public:
 
 };
 
-
-inline bool
-operator== (INode::Id const& lhs, INode::Id const& rhs) noexcept {
-	return (lhs.index == rhs.index) && (lhs.gen == rhs.gen);
-}
 
 inline
 void swap(INode& lhs, INode& rhs) noexcept {

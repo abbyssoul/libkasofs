@@ -86,7 +86,7 @@ In order to build this project following tools must be present in the system:
 * cpplint (for static code analysis in addition to cppcheck)
 * valgrind (for runtime code quality verification)
 
-The code builds as C++17 through C++23. [CI](.github/workflows/ci.yml) builds and tests it on Linux (x86_64 and
+The code requires C++23 or newer. [CI](.github/workflows/ci.yml) builds and tests it on Linux (x86_64 and
 arm64, GCC and Clang), macOS (arm64 and x86_64) and Windows (MSVC, experimental), like libsolace.
 To install build tools on Debian based Linux distribution:
 ```shell

@@ -45,6 +45,8 @@ struct Permissions {
 	constexpr bool isWritable() const noexcept { return can(WRITE); }
 	constexpr bool isExecutable() const noexcept { return can(EXEC); }
 
+	constexpr bool operator== (Permissions const&) const noexcept = default;
+
 	Solace::byte value;
 };
 
@@ -52,13 +54,6 @@ inline constexpr auto kPermissionNone = Permissions{};
 inline constexpr auto kPermissionReadOnly = Permissions{Permissions::READ};
 inline constexpr auto kPermissionWriteOnly = Permissions{Permissions::WRITE};
 inline constexpr auto kPermissionAll = Permissions{Permissions::READ | Permissions::WRITE | Permissions::EXEC};
-
-
-inline constexpr
-bool operator== (Permissions const& lhs, Permissions const& rhs) noexcept { return (lhs.value == rhs.value); }
-
-inline constexpr
-bool operator!= (Permissions const& lhs, Permissions const& rhs) noexcept { return (lhs.value != rhs.value); }
 
 inline
 void swap(Permissions& lhs, Permissions& rhs) noexcept {
@@ -73,14 +68,9 @@ void swap(Permissions& lhs, Permissions& rhs) noexcept {
 struct User {
     Solace::uint32 uid;
     Solace::uint32 gid;
+
+    constexpr bool operator== (User const&) const noexcept = default;
 };
-
-
-inline constexpr
-bool operator== (User const& lhs, User const& rhs) noexcept { return ((lhs.uid == rhs.uid) && (lhs.gid == rhs.gid)); }
-
-inline constexpr
-bool operator!= (User const& lhs, User const& rhs) noexcept { return ((lhs.uid != rhs.uid) || (lhs.gid != rhs.gid)); }
 
 inline
 void swap(User& lhs, User& rhs) noexcept {
@@ -110,14 +100,10 @@ struct FilePermissions {
 	constexpr Permissions group() const noexcept	{ return {static_cast<Solace::byte>((value & GROUP) >> 3)}; }
 	constexpr Permissions others() const noexcept	{ return {static_cast<Solace::byte>((value & OTHER) >> 0)}; }
 
+	constexpr bool operator== (FilePermissions const&) const noexcept = default;
+
 	Solace::uint32 value;
 };
-
-inline constexpr
-bool operator== (FilePermissions const& lhs, FilePermissions const& rhs) noexcept { return (lhs.value == rhs.value); }
-
-inline constexpr
-bool operator!= (FilePermissions const& lhs, FilePermissions const& rhs) noexcept { return (lhs.value != rhs.value); }
 
 inline
 void swap(FilePermissions& lhs, FilePermissions& rhs) noexcept {
@@ -179,23 +165,22 @@ struct FileMode {
 		return (mode & IFMT) | perms.value;
 	}
 
-	bool isDirectory() const noexcept   { return (mode & IFMT) == static_cast<Solace::uint32>(FileTypeMask::Dir); }
-	bool isFile() const noexcept        { return (mode & IFMT) == static_cast<Solace::uint32>(FileTypeMask::File); }
+	constexpr bool isDirectory() const noexcept {
+		return (mode & IFMT) == static_cast<Solace::uint32>(FileTypeMask::Dir);
+	}
+
+	constexpr bool isFile() const noexcept {
+		return (mode & IFMT) == static_cast<Solace::uint32>(FileTypeMask::File);
+	}
+
+	constexpr bool operator== (FileMode const&) const noexcept = default;
 
 	constexpr bool operator== (Solace::uint32 rhs) const noexcept {
 		return (mode == rhs);
 	}
 
-	constexpr bool operator!= (Solace::uint32 rhs) const noexcept {
-		return (mode != rhs);
-	}
-
 	Solace::uint32      mode;       //!< permissions and flags
 };
-
-
-inline bool operator== (FileMode const& lhs, FileMode const& rhs) noexcept { return (lhs.mode == rhs.mode); }
-inline bool operator!= (FileMode const& lhs, FileMode const& rhs) noexcept { return (lhs.mode != rhs.mode); }
 
 
 constexpr

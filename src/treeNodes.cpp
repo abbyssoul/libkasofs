@@ -67,7 +67,7 @@ TreeNodes::isRoot(INode::Id id) const noexcept {
 
 bool
 TreeNodes::uses(VfsId fsId) const noexcept {
-	return std::any_of(_slots.begin(), _slots.end(), [fsId](Slot const& slot) {
+	return std::ranges::any_of(_slots, [fsId](Slot const& slot) noexcept {
 		return slot.fs && slot.inode.fsTypeId == fsId;
 	});
 }
@@ -258,7 +258,7 @@ Optional<Entry>
 TreeNodes::entryByLink(INode::Id dir, LinkId linkId) const {
 	auto const found = _links.find(linkId);
 	auto const* const dirSlot = slotOf(dir);
-	if (!dirSlot || found == _links.end() || !(found->second.dir == dir)) {
+	if (!dirSlot || found == _links.end() || found->second.dir != dir) {
 		return none;
 	}
 

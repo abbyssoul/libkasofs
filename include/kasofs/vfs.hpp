@@ -28,11 +28,12 @@
 #include <solace/path.hpp>
 #include <solace/utils.hpp>  // mv, fwd
 
+#include <concepts>
 #include <functional>
 #include <memory>  // std::unique_ptr
 #include <optional>
-#include <vector>
 #include <unordered_map>
+#include <vector>
 
 
 namespace kasofs {
@@ -337,6 +338,7 @@ public:
 	 * @return Id of the registered vfs or an error.
 	 */
 	template<class Type, typename...Args>
+		requires std::derived_from<Type, Filesystem>
 	Result<VfsId> registerFilesystem(Args&& ...args) {
 		return registerFilesystem(std::make_unique<Type>(Solace::fwd<Args>(args)...));
 	}
@@ -499,6 +501,7 @@ public:
 
 
 	template<typename P, typename F>
+		requires std::invocable<F&, Entry const&, INode const&>
 	Result<Entry>
 	walk(User user, INode::Id rootId, P const& path, F&& f) const {
 		auto maybeNode = nodeById(rootId);

@@ -20,9 +20,11 @@ The rules below are libSolace's, with these project specifics:
 - Library headers are included as `"kasofs/…"`, then libSolace headers as `<solace/…>`, then system headers.
 - `make codecheck` and the unit tests (`make test`) are the checks to run before submitting.
 
-The code must build as C++17 and as C++23. [compile_flags.cmake](../cmake/compile_flags.cmake) defaults
-`CMAKE_CXX_STANDARD` to 17, and CI also builds with Conan's `compiler.cppstd=23`. Avoid facilities that newer
-standards remove, such as `std::result_of`: use `std::invoke_result_t`.
+The minimum standard is C++23. [compile_flags.cmake](../cmake/compile_flags.cmake) defaults to it and
+CI uses Conan's `compiler.cppstd=23`. Check standard library support on all target platforms.
+Use range algorithms for whole ranges and `contains` for membership tests. Use `std::to_underlying`
+from `<utility>` when an enum's underlying type is the intended result. Keep explicit conversions for
+other widths. Prefer designated initializers when adjacent aggregate fields are easy to confuse.
 Older code doesn't always follow these rules. Write new and changed code to these conventions, and don't
 restyle code you aren't otherwise changing.
 
@@ -163,7 +165,7 @@ prefix when you change that code anyway.
 - Make conversion operators `explicit`, for example `constexpr explicit operator bool() const noexcept`.
   Make single-argument constructors `explicit` unless the implicit conversion is intended, as it is for
   views.
-- Use `if constexpr` and C++17 trait variables (`std::is_nothrow_copy_constructible_v<T>`) rather than
+- Use `if constexpr` and trait variables (`std::is_nothrow_copy_constructible_v<T>`) rather than
   tag dispatch. Use `std::enable_if_t<isCallable<F, …>::value, R>` to constrain callable overloads,
   following [traits/callable.hpp](https://github.com/abbyssoul/libsolace/blob/master/include/solace/traits/callable.hpp).
 - Use if-with-initialiser for check-and-propagate: `if (auto res = sink.write(frame); !res) { return res; }`.
