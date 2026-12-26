@@ -20,9 +20,13 @@ using namespace kasofs;
 using namespace Solace;
 
 
+namespace {
+
 uint32 nodeEpochTime() noexcept {
 	return static_cast<uint32>(std::time(nullptr));
 }
+
+}  // namespace
 
 
 kasofs::Result<INode>
@@ -31,11 +35,12 @@ RamFS::createNode(NodeType type, User owner, FilePermissions perms) {
 		return makeError(GenericError::NXIO, "RamFs::createNode");
 	}
 
+	auto const now = nodeEpochTime();
 	INode node{type, owner, perms};
 	node.dataSize = 0;
 	node.vfsData = nextId();
-	node.atime = nodeEpochTime();
-	node.mtime = nodeEpochTime();
+	node.atime = now;
+	node.mtime = now;
 	_dataStore.emplace(node.vfsData, Content{});
 
 	return mv(node);

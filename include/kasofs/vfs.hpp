@@ -29,10 +29,11 @@
 #include <solace/utils.hpp>  // mv, fwd
 
 #include <concepts>
-#include <functional>
+#include <cstddef>  // std::max_align_t
 #include <memory>  // std::unique_ptr
+#include <new>  // std::launder
 #include <optional>
-#include <unordered_map>
+#include <type_traits>
 #include <vector>
 
 
@@ -98,6 +99,7 @@ struct Vfs {
 	/// Largest number of nodes a VFS can have: a node's index has 32 bits, and one value stands for "none".
 	/// The other half of the values is for nodes of mounted trees.
 	static constexpr Solace::uint32 MaxNodes = 0x7FFFFFFE;
+	static constexpr Solace::uint32 TreeFirstIndex = 0x80000000U;
 
 	/// What rename does when a link with the new name exists.
 	enum class RenameMode : Solace::byte {
@@ -124,9 +126,11 @@ struct Vfs {
 		{}
 
 		Hold& operator= (Hold&& rhs) noexcept {
-			using std::swap;
-			swap(_vfs, rhs._vfs);
-			swap(_id, rhs._id);
+			if (this != &rhs) {
+				release();
+				_vfs = Solace::exchange(rhs._vfs, nullptr);
+				_id = rhs._id;
+			}
 			return *this;
 		}
 
@@ -146,15 +150,15 @@ struct Vfs {
 	 */
 	template <typename T>
 	struct Operation {
-		using Finish = std::function<Result<T>(Result<TreeTask::Made>&&)>;
-
 		explicit Operation(Result<T>&& outcome)
 			: _outcome{Solace::mv(outcome)}
 		{}
 
-		Operation(std::unique_ptr<TreeTask>&& task, Finish&& finish) noexcept
+		template <typename F>
+			requires std::invocable<F&, Result<TreeTask::Made>&&>
+		Operation(std::unique_ptr<TreeTask>&& task, F&& finish) noexcept
 			: _task{Solace::mv(task)}
-			, _finish{Solace::mv(finish)}
+			, _finish{Solace::fwd<F>(finish)}
 		{}
 
 		/// Whether there is nothing to run.
@@ -174,9 +178,87 @@ struct Vfs {
 		}
 
 	private:
+		/// Inline move-only callable storage: avoids std::function heap allocations on async tree ops.
+		struct InlineFinish {
+			static constexpr size_t StorageSize = 160;
+
+			InlineFinish() noexcept = default;
+
+			template <typename F>
+				requires(!std::same_as<std::remove_cvref_t<F>, InlineFinish>)
+			explicit InlineFinish(F&& fn) noexcept {
+				using Stored = std::decay_t<F>;
+				static_assert(sizeof(Stored) <= StorageSize, "Operation finish callable exceeds inline storage");
+				static_assert(alignof(Stored) <= alignof(std::max_align_t));
+				static_assert(std::is_nothrow_move_constructible_v<Stored>);
+
+				::new (static_cast<void*>(_storage)) Stored{Solace::fwd<F>(fn)};
+				_ops = &opsFor<Stored>;
+			}
+
+			~InlineFinish() {
+				if (_ops) {
+					_ops->destroy(_storage);
+				}
+			}
+
+			InlineFinish(InlineFinish const&) = delete;
+			InlineFinish& operator= (InlineFinish const&) = delete;
+
+			InlineFinish(InlineFinish&& rhs) noexcept
+				: _ops{Solace::exchange(rhs._ops, nullptr)}
+			{
+				if (_ops) {
+					_ops->move(_storage, rhs._storage);
+				}
+			}
+
+			InlineFinish& operator= (InlineFinish&& rhs) noexcept {
+				if (this != &rhs) {
+					if (_ops) {
+						_ops->destroy(_storage);
+					}
+					_ops = Solace::exchange(rhs._ops, nullptr);
+					if (_ops) {
+						_ops->move(_storage, rhs._storage);
+					}
+				}
+				return *this;
+			}
+
+			Result<T> operator() (Result<TreeTask::Made>&& made) {
+				return _ops->invoke(_storage, Solace::mv(made));
+			}
+
+		private:
+			struct Ops {
+				Result<T> (*invoke)(Solace::byte*, Result<TreeTask::Made>&&);
+				void (*move)(Solace::byte* dst, Solace::byte* src) noexcept;
+				void (*destroy)(Solace::byte*) noexcept;
+			};
+
+			template <typename Stored>
+			static constexpr Ops opsFor{
+				+[](Solace::byte* buf, Result<TreeTask::Made>&& made) -> Result<T> {
+					return (*std::launder(reinterpret_cast<Stored*>(buf)))(Solace::mv(made));
+				},
+				+[](Solace::byte* dst, Solace::byte* src) noexcept {
+					auto* s = std::launder(reinterpret_cast<Stored*>(src));
+					::new (static_cast<void*>(dst)) Stored{Solace::mv(*s)};
+					s->~Stored();
+				},
+				+[](Solace::byte* buf) noexcept {
+					std::launder(reinterpret_cast<Stored*>(buf))->~Stored();
+				},
+			};
+
+			alignas(std::max_align_t) Solace::byte	_storage[StorageSize];
+			Ops const*								_ops{nullptr};
+		};
+
 		std::optional<Result<T>>	_outcome{};
 		std::unique_ptr<TreeTask>	_task{};
-		Finish						_finish{};
+		InlineFinish				_finish{};
 	};
 
 	/// Keeps a node watched, @see watch. The VFS must outlive it, and must not be moved while there is one.
@@ -196,14 +278,16 @@ struct Vfs {
 		Watch(Watch&& rhs) noexcept
 			: _vfs{Solace::exchange(rhs._vfs, nullptr)}
 			, _id{rhs._id}
-			, _descriptor{rhs._descriptor}
+			, _descriptor{Solace::exchange(rhs._descriptor, -1)}
 		{}
 
 		Watch& operator= (Watch&& rhs) noexcept {
-			using std::swap;
-			swap(_vfs, rhs._vfs);
-			swap(_id, rhs._id);
-			swap(_descriptor, rhs._descriptor);
+			if (this != &rhs) {
+				release();
+				_vfs = Solace::exchange(rhs._vfs, nullptr);
+				_id = rhs._id;
+				_descriptor = Solace::exchange(rhs._descriptor, -1);
+			}
 			return *this;
 		}
 
@@ -227,7 +311,7 @@ struct Vfs {
 	using ObserverId = Solace::uint32;
 
 	/// Gets an entry of a directory, its attributes, and the offset of the entry after it. Returns false to stop.
-	using EntryVisitor = std::function<bool(Entry const&, INode const&, Solace::uint64)>;
+	using EntryVisitor = FunctionRef<bool(Entry const&, INode const&, Solace::uint64)>;
 
 public:
 
@@ -254,7 +338,7 @@ public:
 	/// Index management
 	/////////////////////////////////////////////////////////////
 
-	INode::Id rootId() const noexcept { return {0, 0}; }
+	static constexpr INode::Id rootId() noexcept { return {0, 0}; }
 
 	/**
 	 * Get number of nodes in this VFS
@@ -295,8 +379,8 @@ public:
 	hold(INode::Id id) noexcept;
 
 	/// Whether the node belongs to a mounted tree.
-	static bool
-	isInTree(INode::Id id) noexcept;
+	static constexpr bool
+	isInTree(INode::Id id) noexcept { return id.index >= TreeFirstIndex; }
 
 	/////////////////////////////////////////////////////////////
 	/// News about changes
@@ -345,11 +429,8 @@ public:
 
 	/// Register a driver that was made before.
 	Result<VfsId> registerFilesystem(std::unique_ptr<Filesystem> fs) {
-		const auto regId = _nextId;
-		_vfs.emplace(regId, Solace::mv(fs));
-		_nextId += 1;
-
-		return Solace::Ok(regId);
+		_vfs.push_back(Solace::mv(fs));
+		return Solace::Ok(static_cast<VfsId>(_vfs.size()));
 	}
 
 	/**
@@ -785,9 +866,8 @@ private:
 	Solace::uint32				_genCount{0};  //!< Generation of the next node: no two nodes have the same.
 	size_type					_nodeCount{0};  //!< Number of linked nodes.
 
-	/// Registered virtual filesystems, apart from the built-in directories
-	VfsId _nextId{DirFs::kTypeId + 1};
-	std::unordered_map<VfsId, std::unique_ptr<Filesystem>> _vfs;
+	/// Registered virtual filesystems, apart from the built-in directories (id = index + 1)
+	std::vector<std::unique_ptr<Filesystem>> _vfs;
 
 	std::vector<std::pair<ObserverId, ChangeObserver>>	_observers;
 	ObserverId					_nextObserver{0};

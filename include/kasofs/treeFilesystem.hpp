@@ -16,8 +16,8 @@
 
 #include "change.hpp"
 #include "fs.hpp"
+#include "functionRef.hpp"
 
-#include <functional>
 #include <memory>  // std::unique_ptr
 
 
@@ -110,7 +110,7 @@ struct TreeFilesystem : public Filesystem {
 	 * description only, that no operation accepts.
 	 * @return False to stop.
 	 */
-	using EntryVisitor = std::function<bool(Solace::StringView, INode const&, Solace::uint64)>;
+	using EntryVisitor = FunctionRef<bool(Solace::StringView, INode const&, Solace::uint64)>;
 
 	TreeFilesystem* asTree() noexcept final { return this; }
 
@@ -177,7 +177,7 @@ struct TreeFilesystem : public Filesystem {
 	virtual auto space(INode const& node) -> Result<Space> = 0;
 
 	/// Gets a change of a watched file: its kind, INode::fileId of the file, and for a directory the name that changed.
-	using ChangeVisitor = std::function<void(ChangeKind, Solace::uint64, Solace::StringView)>;
+	using ChangeVisitor = FunctionRef<void(ChangeKind, Solace::uint64, Solace::StringView)>;
 
 	/**
 	 * Begin to notice when others change a file: its attributes, and its content or names. Changes that were made with

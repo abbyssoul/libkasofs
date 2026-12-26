@@ -20,6 +20,9 @@
 
 #include <solace/utils.hpp>  // exchange
 
+#include <cstddef>  // std::ptrdiff_t
+#include <functional>  // std::less
+#include <iterator>  // std::forward_iterator_tag
 #include <map>
 #include <string>  // std::string
 #include <string_view>
@@ -74,17 +77,19 @@ struct Link {
  * the names first to change a directory while going through it. begin() can be called again after a change.
  */
 struct EntriesEnumerator {
-	/// Order of names, by their bytes. It is transparent, so that a name can be found without making a string of it.
-	struct NameOrder {
-		using is_transparent = void;
-
-		bool operator() (std::string_view lhs, std::string_view rhs) const noexcept { return lhs < rhs; }
-	};
-
-	using Entries = std::map<std::string, Link, NameOrder>;
+	using Entries = std::map<std::string, Link, std::less<>>;
 	using Iter = Entries::const_iterator;
 
 	struct Iterator {
+		using iterator_concept = std::forward_iterator_tag;
+		using value_type = Entry;
+		using difference_type = std::ptrdiff_t;
+
+		Iterator() noexcept = default;
+		explicit Iterator(Iter pos) noexcept
+			: _position{pos}
+		{}
+
 		bool operator== (Iterator const& other) const noexcept {
 			return (_position == other._position);
 		}
@@ -92,6 +97,12 @@ struct EntriesEnumerator {
 		Iterator& operator++ () {
 			++_position;
 			return *this;
+		}
+
+		Iterator operator++ (int) {
+			auto prev = *this;
+			++_position;
+			return prev;
 		}
 
 		Entry operator* () const {
@@ -103,8 +114,7 @@ struct EntriesEnumerator {
 			return Entry{Solace::StringView(name.data(), name.size()), link.nodeId, link.id};
 		}
 
-		Iter _position;
-		Iter _end;
+		Iter _position{};
 	};
 
 	~EntriesEnumerator();
@@ -123,7 +133,13 @@ struct EntriesEnumerator {
 	{}
 
 	EntriesEnumerator& operator= (EntriesEnumerator&& rhs) noexcept {
-		return swap(rhs);
+		if (this != &rhs) {
+			release();
+			_vfs = Solace::exchange(rhs._vfs, nullptr);
+			_dirId = rhs._dirId;
+			_entries = Solace::exchange(rhs._entries, nullptr);
+		}
+		return *this;
 	}
 
 	EntriesEnumerator& swap(EntriesEnumerator& rhs) noexcept {
@@ -135,10 +151,12 @@ struct EntriesEnumerator {
 		return *this;
 	}
 
-	auto begin() const noexcept  { return _entries ? Iterator{_entries->begin(), _entries->end()} : Iterator{}; }
-	auto end() const noexcept    { return _entries ? Iterator{_entries->end(), _entries->end()} : Iterator{}; }
+	auto begin() const noexcept  { return _entries ? Iterator{_entries->begin()} : Iterator{}; }
+	auto end() const noexcept    { return _entries ? Iterator{_entries->end()} : Iterator{}; }
 
 private:
+	void release() noexcept;
+
 	Vfs*			_vfs;
 	INode::Id		_dirId;
 	Entries const*	_entries;
@@ -210,7 +228,7 @@ struct DirFs final : public Filesystem {
 	Result<EntriesEnumerator>
 	enumerateEntries(Vfs& vfs, INode::Id dirNodeId, INode const& dirNode) const noexcept;
 
-	static bool isDirectoryNode(INode const& node) noexcept {
+	static constexpr bool isDirectoryNode(INode const& node) noexcept {
 		return (kNodeType == node.nodeTypeId);
 	}
 

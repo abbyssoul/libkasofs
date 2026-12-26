@@ -19,6 +19,8 @@
 using namespace kasofs;
 using namespace Solace;
 
+static_assert(TreeNodes::FirstIndex == Vfs::TreeFirstIndex);
+
 
 Filesystem::~Filesystem() = default;
 
@@ -91,8 +93,15 @@ SharedContent::splice(size_type, size_type, int) {
 
 
 EntriesEnumerator::~EntriesEnumerator() {
-	if (_vfs) {  // Not moved from
-		_vfs->unpinNode(_dirId);
+	release();
+}
+
+
+void
+EntriesEnumerator::release() noexcept {
+	if (auto* const vfs = exchange(_vfs, nullptr)) {  // Not moved from
+		_entries = nullptr;
+		vfs->unpinNode(_dirId);
 	}
 }
 
@@ -157,8 +166,8 @@ Vfs& Vfs::operator= (Vfs&&) noexcept = default;
 
 void
 Vfs::Hold::release() noexcept {
-	if (_vfs) {
-		_vfs->_trees->unpin(_id);
+	if (auto* const vfs = exchange(_vfs, nullptr)) {
+		vfs->_trees->unpin(_id);
 	}
 }
 
@@ -176,13 +185,15 @@ Vfs::hold(INode::Id id) noexcept {
 
 void
 Vfs::Watch::release() noexcept {
-	if (!_vfs) {
+	auto* const vfs = exchange(_vfs, nullptr);
+	if (!vfs) {
 		return;
 	}
 
-	_vfs->_watches -= 1;
-	_vfs->_trees->unwatch(_id);  // Does nothing for other nodes
-	auto const entry = _vfs->liveEntry(_id);
+	_descriptor = -1;
+	vfs->_watches -= 1;
+	vfs->_trees->unwatch(_id);  // Does nothing for other nodes
+	auto const entry = vfs->liveEntry(_id);
 	if (entry && entry->watches > 0) {
 		entry->watches -= 1;
 	}
@@ -214,13 +225,17 @@ Vfs::takeChanges() {
 		return;
 	}
 
-	for (auto const& driver : _vfs) {
-		auto* const tree = driver.second->asTree();
+	for (size_t i = 0; i < _vfs.size(); ++i) {
+		if (!_vfs[i]) {
+			continue;
+		}
+		auto* const tree = _vfs[i]->asTree();
 		if (!tree) {
 			continue;
 		}
 
-		tree->takeChanges([&, fsId = driver.first](ChangeKind kind, uint64 fileId, StringView name) {
+		auto const fsId = static_cast<VfsId>(i + 1);
+		tree->takeChanges([&, fsId](ChangeKind kind, uint64 fileId, StringView name) {
 			if (kind == ChangeKind::Everything) {
 				tell({kind, INode::Id{0, 0}});
 			} else if (auto const id = _trees->knownFile(fsId, fileId); id && _trees->isWatched(*id)) {
@@ -258,12 +273,16 @@ Vfs::changed(INode::Id id, ChangeKind kind, StringView name) const {
 		return;
 	}
 	auto const fileId = _trees->fileIdOf(id);
-	for (auto const& driver : _vfs) {
-		auto const* const tree = driver.second->asTree();
+	for (size_t i = 0; i < _vfs.size(); ++i) {
+		if (!_vfs[i]) {
+			continue;
+		}
+		auto const* const tree = _vfs[i]->asTree();
 		if (!tree || tree == fs || tree->volume() != fs->volume()) {
 			continue;
 		}
-		if (auto const same = _trees->knownFile(driver.first, fileId); same && _trees->isWatched(*same)) {
+		auto const fsId = static_cast<VfsId>(i + 1);
+		if (auto const same = _trees->knownFile(fsId, fileId); same && _trees->isWatched(*same)) {
 			tell({kind, *same, name});
 		}
 	}
@@ -294,12 +313,6 @@ Vfs::removeObserver(ObserverId id) {
 Optional<INode::Id>
 Vfs::watchedIn(INode::Id dir, StringView name) const {
 	return _watches > 0 ? _trees->knownAs(dir, name) : none;
-}
-
-
-bool
-Vfs::isInTree(INode::Id id) noexcept {
-	return TreeNodes::isTreeNode(id);
 }
 
 
@@ -335,8 +348,8 @@ Vfs::unregisterFileSystem(VfsId fsId) {
 		return makeError(GenericError::PERM, "unregisterFileSystem: built-in");
 	}
 
-	auto const driver = _vfs.find(fsId);
-	if (driver == _vfs.end()) {
+	auto const index = static_cast<size_t>(fsId - 1);
+	if (index >= _vfs.size() || !_vfs[index]) {
 		return makeError(GenericError::BADF, "unregisterFileSystem");
 	}
 
@@ -348,7 +361,7 @@ Vfs::unregisterFileSystem(VfsId fsId) {
 		return makeError(GenericError::BUSY, "unregisterFileSystem");
 	}
 
-	_vfs.erase(driver);
+	_vfs[index].reset();
 	return Ok();
 }
 
@@ -928,11 +941,12 @@ Vfs::findFs(VfsId id) const noexcept {
 		return Optional<Filesystem*>{_directories.get()};
 	}
 
-	auto it = _vfs.find(id);
-	if (it == _vfs.end())
+	auto const index = static_cast<size_t>(id - 1);
+	if (index >= _vfs.size() || !_vfs[index]) {
 		return none;
+	}
 
-	return it->second.get();
+	return _vfs[index].get();
 }
 
 

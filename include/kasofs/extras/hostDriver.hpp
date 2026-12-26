@@ -40,6 +40,12 @@ namespace kasofs {
  */
 struct HostFS final : public TreeFilesystem {
 
+private:
+	struct PassKey {
+		explicit PassKey() = default;
+	};
+
+public:
 	/**
 	 * Closes a descriptor when it likes, on any thread. It must take the descriptor in any case, and not throw. It can be
 	 * called on each thread that uses the files, for as long as the driver or content shared by it exists.
@@ -54,6 +60,9 @@ struct HostFS final : public TreeFilesystem {
 	 */
 	static Result<std::unique_ptr<HostFS>>
 	make(Solace::StringView path, Closer closer = {});
+
+	HostFS(PassKey, int rootFd, Solace::uint64 device, Solace::uint32 uid,
+		   std::shared_ptr<Closer const> closer) noexcept;
 
 	~HostFS() override;
 
@@ -107,8 +116,6 @@ struct HostFS final : public TreeFilesystem {
 
 private:
 	struct Watches;
-
-	HostFS(int rootFd, Solace::uint64 device, Solace::uint32 uid, std::shared_ptr<Closer const> closer) noexcept;
 
 	int				_root;
 	Solace::uint64	_device;  //!< Inode numbers are unique on one device only: nothing on another one is served

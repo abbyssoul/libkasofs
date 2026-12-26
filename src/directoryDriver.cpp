@@ -124,11 +124,11 @@ DirFs::addEntry(INode& dirNode, Entry entry) {
 	if (it == _adjacencyList.end())
 		return makeError(GenericError::NOENT, "DirFs::addEntry");
 
-	auto maybeEmplaced = it->second.try_emplace(std::string{entry.name.data(), entry.name.size()},
-												Link{entry.nodeId, _nextLinkId});
-	if (maybeEmplaced.second == false) {
+	if (it->second.contains(as_std_view(entry.name))) {
 		return makeError(GenericError::EXIST, "DirFS::addEntry");
 	}
+
+	it->second.try_emplace(std::string{entry.name.data(), entry.name.size()}, Link{entry.nodeId, _nextLinkId});
 	_nextLinkId += 1;
 
 	return Ok();
@@ -168,23 +168,22 @@ DirFs::renameEntry(INode& dirNode, StringView from, StringView to) {
 		return makeError(GenericError::NOENT, "DirFs::renameEntry");
 
 	auto& entries = it->second;
-	auto newName = std::string{to.data(), to.size()};  // Allocates: nothing has changed yet
 	auto const source = entries.find(as_std_view(from));
 	if (source == entries.end())
 		return makeError(GenericError::NOENT, "DirFs::renameEntry");
 
 	Optional<INode::Id> replacedId;
-	auto const target = entries.find(newName);
+	auto const target = entries.find(as_std_view(to));
 	if (target == source) {
 		return replacedId;
 	}
 
-	// From here on nothing allocates, so nothing can fail part way.
 	if (target != entries.end()) {
 		replacedId = target->second.nodeId;
 		target->second = source->second;
 		entries.erase(source);
 	} else {
+		auto newName = std::string{to.data(), to.size()};  // Allocates before extracting so failure changes nothing
 		auto entry = entries.extract(source);
 		entry.key().swap(newName);
 		entries.insert(mv(entry));

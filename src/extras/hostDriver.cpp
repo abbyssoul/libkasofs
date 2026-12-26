@@ -12,9 +12,9 @@
 
 #include <algorithm>  // std::min
 #include <cerrno>
+#include <charconv>  // std::to_chars
 #include <climits>  // NAME_MAX
 #include <cstddef>  // offsetof
-#include <cstdio>
 #include <cstring>  // memcpy
 #include <functional>  // std::less
 #include <limits>
@@ -67,15 +67,18 @@ struct Descriptor {
 
 /// Whether to close a descriptor can take long: the file is freed if it was removed, or was written to.
 bool
-canWaitToClose(int fd) noexcept {
+canWaitToClose(int fd, bool isPathFd = false) noexcept {
 	struct stat stats;
-	return (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY || (fstat(fd, &stats) == 0 && stats.st_nlink == 0);
+	if (!isPathFd && (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
+		return true;
+	}
+	return fstat(fd, &stats) == 0 && stats.st_nlink == 0;
 }
 
 
 kasofs::Result<void>
-closeWith(std::shared_ptr<HostFS::Closer const> const& closer, int fd) noexcept {
-	if (closer && canWaitToClose(fd)) {
+closeWith(std::shared_ptr<HostFS::Closer const> const& closer, int fd, bool isPathFd = false) noexcept {
+	if (closer && canWaitToClose(fd, isPathFd)) {
 		(*closer)(fd);
 		return Ok();
 	}
@@ -91,7 +94,11 @@ closeWith(std::shared_ptr<HostFS::Closer const> const& closer, int fd) noexcept 
 /// Path of a file that is open, whatever its name is now. It leads to the file itself, also from an O_PATH descriptor.
 struct PathOf {
 	explicit PathOf(int fd) noexcept {
-		std::snprintf(value, sizeof(value), "/proc/self/fd/%d", fd);
+		constexpr char Prefix[] = "/proc/self/fd/";
+		constexpr size_t PrefixLen = sizeof(Prefix) - 1;
+		std::memcpy(value, Prefix, PrefixLen);
+		auto const [end, ec] = std::to_chars(value + PrefixLen, value + sizeof(value) - 1, fd);
+		*end = '\0';
 	}
 
 	char value[32];
@@ -356,14 +363,14 @@ HostFS::make(StringView path, Closer closer) {
 	}
 
 	auto shared = closer ? std::make_shared<Closer const>(mv(closer)) : nullptr;
-	auto driver = std::unique_ptr<HostFS>{new HostFS{root.fd, stats.st_dev, geteuid(), mv(shared)}};
+	auto driver = std::make_unique<HostFS>(PassKey{}, root.fd, stats.st_dev, geteuid(), mv(shared));
 	root.release();
 
 	return Ok(mv(driver));
 }
 
 
-HostFS::HostFS(int rootFd, uint64 device, uint32 uid, std::shared_ptr<Closer const> closer) noexcept
+HostFS::HostFS(PassKey, int rootFd, uint64 device, uint32 uid, std::shared_ptr<Closer const> closer) noexcept
 	: _root{rootFd}
 	, _device{device}
 	, _uid{uid}
@@ -498,7 +505,7 @@ renameIn(INode const& fromDir, StringView from, INode const& toDir, StringView t
 }
 
 kasofs::Result<Filesystem::OpenFID>
-openFile(INode const& node, Permissions op) noexcept {
+openFile(INode const& node, Permissions op, bool truncates = false) noexcept {
 	if (node.kind == NodeKind::Symlink) {
 		return makeError(SystemErrors::LOOP, "open: symbolic link");
 	}
@@ -506,7 +513,8 @@ openFile(INode const& node, Permissions op) noexcept {
 		return makeError(GenericError::PERM, "open: not a file");
 	}
 
-	auto const fd = ::open(PathOf{fdOf(node)}.value, openFlags(op));
+	auto const flags = openFlags(op) | (truncates ? O_TRUNC : 0);
+	auto const fd = ::open(PathOf{fdOf(node)}.value, flags);
 	if (fd < 0) {
 		return makeErrno("open");
 	}
@@ -594,7 +602,8 @@ private:
 	}
 
 	Failure open() noexcept {
-		if (_request.truncates) {
+		auto const canOpenTrunc = _request.truncates && _request.mode.can(Permissions::WRITE);
+		if (_request.truncates && !canOpenTrunc) {
 			auto maybeFile = openFile(_request.node, Permissions::WRITE);
 			if (!maybeFile) {
 				return maybeFile.moveError();
@@ -605,7 +614,7 @@ private:
 			}
 		}
 
-		auto maybeFile = openFile(_request.node, _request.mode);
+		auto maybeFile = openFile(_request.node, _request.mode, canOpenTrunc);
 		if (!maybeFile) {
 			return maybeFile.moveError();
 		}
@@ -1043,7 +1052,7 @@ HostFS::createNode(NodeType, User, FilePermissions) {
 
 kasofs::Result<void>
 HostFS::destroyNode(INode& node) {
-	closeWith(_closer, fdOf(node));  // Nothing was written through it
+	closeWith(_closer, fdOf(node), true);  // O_PATH descriptor: never writable
 	return Ok();
 }
 

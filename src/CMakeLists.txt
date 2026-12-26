@@ -1,7 +1,6 @@
 set(SOURCE_FILES
     vfs.cpp
     file.cpp
-    vinode.cpp
     directoryDriver.cpp
     treeNodes.cpp
     extras/ramfsDriver.cpp

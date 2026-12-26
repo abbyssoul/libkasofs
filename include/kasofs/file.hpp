@@ -48,7 +48,16 @@ struct File {
 	{}
 
 	File& operator= (File&& rhs) noexcept {
-		return swap(rhs);
+		if (this != &rhs) {
+			close();
+			_vfs = Solace::exchange(rhs._vfs, nullptr);
+			_fid = rhs._fid;
+			_nodeId = rhs._nodeId;
+			_op = rhs._op;
+			_readOffset = rhs._readOffset;
+			_writeOffset = rhs._writeOffset;
+		}
+		return *this;
 	}
 
 	File& swap(File& rhs) noexcept {
@@ -111,10 +120,10 @@ struct File {
 	/// Current state of the file's node. Changes made through other files or the VFS are seen.
 	Result<INode> stat() const noexcept;
 
-	INode::Id nodeId() const noexcept { return _nodeId; }
+	constexpr INode::Id nodeId() const noexcept { return _nodeId; }
 
 	/// What the file is open for.
-	Permissions mode() const noexcept { return _op; }
+	constexpr Permissions mode() const noexcept { return _op; }
 
 	/// Nodes are updated as each operation completes: there is nothing to flush.
 	void flush() noexcept {}
@@ -124,9 +133,11 @@ struct File {
 	}
 
 private:
-	/// Run an operation on the current node and the driver that serves it, then store the node it updated.
+	void close() noexcept;
+
+	/// Run an operation on the current node and the driver that serves it, optionally storing updates to the node.
 	template <typename T, typename F>
-	Result<T> update(Solace::StringLiteral tag, F&& operation);
+	Result<T> update(Solace::StringLiteral tag, F&& operation, bool storesNode = true);
 
 	/// Move one of the offsets.
 	Result<size_type>

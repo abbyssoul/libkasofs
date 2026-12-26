@@ -11,10 +11,7 @@
 
 
 #include <solace/posixErrorDomain.hpp>
-#include <solace/unit.hpp>
 
-
-#include <functional>
 #include <limits>
 
 
@@ -23,25 +20,32 @@ using namespace Solace;
 
 
 File::~File() {
-	if (!_vfs) {  // Moved from
+	close();
+}
+
+
+void
+File::close() noexcept {
+	auto* const vfs = exchange(_vfs, nullptr);
+	if (!vfs) {  // Moved from
 		return;
 	}
 
-	if (auto maybeNode = _vfs->usedNode(_nodeId)) {
+	if (auto maybeNode = vfs->usedNode(_nodeId)) {
 		auto node = *maybeNode;
-		if (auto maybeFs = _vfs->findFsOf(node)) {
+		if (auto maybeFs = vfs->findFsOf(node)) {
 			(*maybeFs)->close(_fid, node);  // Nothing is left to report a close error to
-			_vfs->storeNode(_nodeId, node);
+			vfs->storeNode(_nodeId, node);
 		}
 	}
 
-	_vfs->unpinNode(_nodeId);  // Destroys the node if it was unlinked while open
+	vfs->unpinNode(_nodeId);  // Destroys the node if it was unlinked while open
 }
 
 
 template <typename T, typename F>
 kasofs::Result<T>
-File::update(StringLiteral tag, F&& operation) {
+File::update(StringLiteral tag, F&& operation, bool storesNode) {
 	if (!_vfs)
 		return makeError(GenericError::NODEV, tag);
 
@@ -57,7 +61,7 @@ File::update(StringLiteral tag, F&& operation) {
 	}
 
 	kasofs::Result<T> result = operation(**maybeFs, node);
-	if (result) {
+	if (result && storesNode) {
 		_vfs->storeNode(_nodeId, node);
 	}
 
@@ -156,7 +160,7 @@ File::share(Permissions op) {
 
 	return update<std::shared_ptr<SharedContent>>("File::share", [this](Filesystem& fs, INode&) {
 		return fs.share(_fid);
-	});
+	}, false);
 }
 
 
@@ -168,7 +172,7 @@ File::readAtOnce(size_type offset, MutableMemoryView dest) {
 
 	return update<Optional<size_type>>("File::readAtOnce", [this, offset, dest](Filesystem& fs, INode&) {
 		return fs.readAtOnce(_fid, offset, dest);
-	});
+	}, false);
 }
 
 
